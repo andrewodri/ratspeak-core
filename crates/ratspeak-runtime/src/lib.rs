@@ -749,8 +749,8 @@ pub fn apply_lxmf_settings_from_state(state: &AppState, mgr: &mut lxmf::LxmfMana
     apply_hosting_options(&state.hosting_options(), mgr);
 }
 
-/// Peering and storage for the hosted inbox. Chosen peers join the router's static set; the
-/// active client relay stays static whatever is chosen.
+/// Peering and storage for the hosted inbox: chosen peers are its static
+/// peers, as lxmd's `static_peers`, and `chosen_only` its `from_static_only`.
 pub fn apply_hosting_options(
     options: &ratspeak_api::network::PropagationHostingOptions,
     mgr: &mut lxmf::LxmfManager,
@@ -764,21 +764,33 @@ pub fn apply_hosting_options(
     mgr.router.config.ext.from_static_only = options.chosen_only;
     mgr.router
         .set_message_storage_limit(Some(options.storage_mb as usize * 1_000_000));
-    let relay = mgr.router.outbound_propagation_node;
-    let previous = std::mem::take(&mut mgr.chosen_peers);
-    mgr.router
-        .static_peers
-        .retain(|h| !previous.contains(h) || chosen.contains(h) || Some(*h) == relay);
-    for hash in &chosen {
-        mgr.router
-            .peers
-            .entry(*hash)
-            .or_insert_with(|| lxmf_core::peer::LxmPeer::new(*hash));
-        if !mgr.router.static_peers.contains(hash) {
-            mgr.router.static_peers.push(*hash);
-        }
+    match mgr.peering.as_mut() {
+        Some(peering) => peering.set_static_peers(&mut mgr.router, &chosen),
+        None => mgr.router.static_peers = chosen.clone(),
     }
     mgr.chosen_peers = chosen;
+}
+
+/// `LXMRouter.offer_request` and `propagation_resource_advertised` under
+/// `from_static_only`: only chosen peers may sync to the hosted inbox.
+fn hosted_sync_allowed(state: &AppState, remote_identity_hash: Option<&[u8; 16]>) -> bool {
+    let options = state.hosting_options();
+    if !options.chosen_only {
+        return true;
+    }
+    let Some(identity) = remote_identity_hash else {
+        return false;
+    };
+    let remote = hex::encode(
+        rns_identity::destination::Destination::hash_from_name_and_identity(
+            LXMF_PROPAGATION_APP_NAME,
+            Some(identity),
+        ),
+    );
+    options
+        .chosen_peers
+        .iter()
+        .any(|peer| peer.eq_ignore_ascii_case(&remote))
 }
 
 /// Path responses must advertise the same live node policy as our ordinary
@@ -1577,11 +1589,20 @@ async fn finish_shutdown_inner(
     }
     // A manager a panic poisoned is dropped like any other,
     // so the next run can install its own.
-    *state
+    let manager = state
         .lxmf
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     state.lxmf.clear_poison();
+    // Python's exit_handler saves peer state; here what is not yet committed.
+    if let Some(mut manager) = manager
+        && let Some(mut peering) = manager.peering.take()
+    {
+        peering
+            .save_at_exit(&mut manager.router, propagation::now_f64())
+            .await;
+    }
     // All signing loops are down — re-lock the token (drops the on-card PIN cache).
     if let Some(id) = hw_identity.filter(|_| relock_identity) {
         id.lock();
@@ -3081,13 +3102,17 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                                     .and_then(|ids| ids.get(&link_id).copied());
                                 let identity_known = remote_identity_hash.is_some();
                                 let peer_hash = remote_identity_hash.unwrap_or([0u8; 16]);
+                                let access_allowed = hosted_sync_allowed(
+                                    &prop_hosting_state,
+                                    remote_identity_hash.as_ref(),
+                                );
                                 Some(node.handle_offer_request(
                                     &data,
                                     lxmf_core::propagation_node::OfferRequestContext {
                                         peer_hash,
                                         identity_known,
                                         is_throttled: false,
-                                        access_allowed: true,
+                                        access_allowed,
                                         local_identity_hash: Some(&local_identity_hash),
                                         remote_identity_hash: remote_identity_hash.as_ref(),
                                     },
@@ -3143,6 +3168,7 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                     link_mgr.set_accounting_event_channel(accounting_tx);
                     let resource_owners =
                         hosted_propagation::install_resource_admission(&mut link_mgr, &state);
+                    let sync_identities = link_mgr.link_identities_handle();
                     if !state.set_propagation_host_readiness(
                         identity_id,
                         generation,
@@ -3154,6 +3180,22 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                     if let Ok(mut manager) = state.lxmf.lock()
                         && let Some(manager) = manager.as_mut()
                     {
+                        // Peers live in peers.db in the hosted store root, as lxmd's.
+                        match lxmf_core::propagation_peering::PropagationPeering::open(
+                            lxmf_core::propagation_sync::PeerSyncContext {
+                                transport_tx: rns_mgr.handle.transport_tx.clone(),
+                                identity: manager.identity.clone(),
+                                propagation_node: prop_node.clone(),
+                            },
+                            &mut manager.router,
+                            propagation::now_f64(),
+                        ) {
+                            Ok(peering) => manager.peering = Some(peering),
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "hosted inbox peers unavailable; it serves clients without syncing"
+                            ),
+                        }
                         apply_lxmf_settings_from_state(&state, manager);
                     }
                     let prop_shutdown = state
@@ -3175,6 +3217,7 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                         pkt_rx,
                         accounting_rx,
                         resource_owners,
+                        sync_identities,
                         store_shutdown,
                     ));
                 }

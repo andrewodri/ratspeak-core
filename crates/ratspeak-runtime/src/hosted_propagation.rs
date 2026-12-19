@@ -23,6 +23,7 @@ pub(crate) struct ResourceOwner {
     _permit: OwnedSemaphorePermit,
 }
 type ResourceOwners = Arc<Mutex<HashMap<[u8; 16], Arc<ResourceOwner>>>>;
+type LinkIdentities = Arc<Mutex<HashMap<[u8; 16], [u8; 16]>>>;
 fn resource_slots() -> &'static Arc<Semaphore> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SLOTS.get_or_init(|| Arc::new(Semaphore::new(3)))
@@ -34,14 +35,25 @@ pub(crate) fn install_resource_admission(
 ) -> ResourceOwners {
     let owners: ResourceOwners = Arc::new(Mutex::new(HashMap::new()));
     let accept_owners = owners.clone();
+    let identities = manager.link_identities_handle();
     let state = Arc::downgrade(state);
     manager.set_resource_strategy(rns_runtime::prelude::ResourceStrategy::AcceptApp);
     manager.set_resource_accept_handler(move |link, advertisement| {
-        if !state
-            .upgrade()
-            .is_some_and(|state| state.effective_propagation_hosting())
-        {
+        let Some(state) = state.upgrade() else {
             return false;
+        };
+        if !state.effective_propagation_hosting() {
+            return false;
+        }
+        // A deposit carries the app flag; a sync must come from a chosen peer.
+        if !advertisement.flags.app_flag {
+            let remote = identities
+                .lock()
+                .ok()
+                .and_then(|identities| identities.get(&link).copied());
+            if !crate::hosted_sync_allowed(&state, remote.as_ref()) {
+                return false;
+            }
         }
         if crate::inbound_resource_admission_bytes(
             advertisement.data_size,
@@ -181,12 +193,22 @@ struct Job {
     data: Bytes,
     receipt: Option<LinkPacketReceipt>,
     _resource: Option<Arc<ResourceOwner>>,
+    /// An identified sender's propagation destination, for a Resource.
+    remote: Option<[u8; 16]>,
+    /// Entries stored before the batch waited on another writer.
+    stored: Vec<[u8; 32]>,
+}
+/// Messages in a batch: every validated one with its size, and those newly stored.
+#[derive(Default)]
+struct Admitted {
+    validated: Vec<([u8; 32], u64)>,
+    stored: Vec<[u8; 32]>,
 }
 enum Outcome {
-    Stored,
+    Stored(Admitted),
     InvalidStamp,
     Unavailable,
-    Pending(PropagationAdmissionWaiter),
+    Pending(PropagationAdmissionWaiter, Vec<[u8; 32]>),
 }
 
 fn execute(node: &Arc<Mutex<PropagationNode>>, data: &Bytes) -> Outcome {
@@ -208,6 +230,13 @@ fn execute(node: &Arc<Mutex<PropagationNode>>, data: &Bytes) -> Outcome {
         };
         validated.push(blob);
     }
+    let mut admitted = Admitted {
+        validated: validated
+            .iter()
+            .map(|blob| (blob.transient_id(), blob.len().saturating_sub(32) as u64))
+            .collect(),
+        stored: Vec::new(),
+    };
     for blob in validated {
         let plan = match node.lock() {
             Ok(mut node) => node.plan_opaque_admission(blob),
@@ -221,7 +250,9 @@ fn execute(node: &Arc<Mutex<PropagationNode>>, data: &Bytes) -> Outcome {
                 }
                 continue;
             }
-            PropagationAdmission::Pending(waiter) => return Outcome::Pending(waiter),
+            PropagationAdmission::Pending(waiter) => {
+                return Outcome::Pending(waiter, admitted.stored);
+            }
             // Processed before and no longer stored: accepted, nothing written.
             PropagationAdmission::AlreadyProcessed => continue,
             PropagationAdmission::Rejected => return Outcome::Unavailable,
@@ -236,6 +267,7 @@ fn execute(node: &Arc<Mutex<PropagationNode>>, data: &Bytes) -> Outcome {
                 {
                     return Outcome::Unavailable;
                 }
+                admitted.stored.push(tid);
             }
             Err(_) => {
                 if let Ok(mut node) = node.lock() {
@@ -249,7 +281,30 @@ fn execute(node: &Arc<Mutex<PropagationNode>>, data: &Bytes) -> Outcome {
             }
         }
     }
-    Outcome::Stored
+    Outcome::Stored(admitted)
+}
+
+/// `propagation_resource_concluded` and `lxmf_propagation` for the hosted
+/// inbox's peering: an identified sender's handled messages and autopeering,
+/// and each newly stored message queued for the other peers.
+fn report_admitted(state: &AppState, remote: Option<[u8; 16]>, admitted: Admitted) {
+    let Ok(mut lxmf) = state.lxmf.lock() else {
+        return;
+    };
+    let Some(manager) = lxmf.as_mut() else {
+        return;
+    };
+    let Some(peering) = manager.peering.as_mut() else {
+        return;
+    };
+    let from_peer = remote.filter(|remote| manager.router.peers.contains_key(remote));
+    if let Some(remote) = remote {
+        peering.on_peer_resource_concluded(&manager.router, remote);
+        peering.on_peer_messages_validated(&mut manager.router, remote, &admitted.validated);
+    }
+    for transient_id in admitted.stored {
+        peering.on_message_stored(transient_id, from_peer);
+    }
 }
 
 /// Four actual blocking workers, FIFO per Link and round-robin between Links.
@@ -260,6 +315,7 @@ pub(crate) async fn run(
     mut packets: mpsc::Receiver<InboundLinkPacket>,
     mut resources: mpsc::UnboundedReceiver<LinkManagerAccountingEvent>,
     owners: ResourceOwners,
+    identities: LinkIdentities,
     shutdown: ShutdownSignal,
 ) {
     let _host = active_hosts().clone().read_owned().await;
@@ -312,21 +368,27 @@ pub(crate) async fn run(
             biased;
             _ = shutdown.wait(), if !stopping => { stopping=true; queues.clear(); ready.clear(); pending.abort_all(); if let Ok(mut owners)=owners.lock(){owners.clear();} None },
             finished = workers.join_next(), if !workers.is_empty() => {
-                if let Some(Ok((job, outcome))) = finished {
-                    let outcome = if let Outcome::Pending(waiter) = outcome {
+                if let Some(Ok((mut job, outcome))) = finished {
+                    let mut outcome = if let Outcome::Pending(waiter, stored) = outcome {
+                        job.stored.extend(stored);
                         if !stopping {
                             pending.spawn(async move { let result=waiter.wait().await; (job,result) });
                         }
                         continue;
                     } else { outcome };
-                    if !stopping && !shutdown.is_triggered() && state.current_identity_session_generation()==generation && state.effective_propagation_hosting()
-                        && let Some(receipt)=job.receipt
+                    let current = !stopping && !shutdown.is_triggered() && state.current_identity_session_generation()==generation && state.effective_propagation_hosting();
+                    if current && let Outcome::Stored(admitted) = &mut outcome {
+                        let mut admitted = std::mem::take(admitted);
+                        admitted.stored.append(&mut job.stored);
+                        report_admitted(&state, job.remote, admitted);
+                    }
+                    if current && let Some(receipt)=job.receipt
                     {
                         match outcome {
-                            Outcome::Stored => { drop(receipt.accept()); }
+                            Outcome::Stored(_) => { drop(receipt.accept()); }
                             Outcome::InvalidStamp => { drop(receipt.reject_and_close(LinkPacketRejection::InvalidPropagationStamp)); }
                             Outcome::Unavailable => { drop(receipt.close_without_proof()); }
-                            Outcome::Pending(_) => unreachable!("waiter moved into pending set"),
+                            Outcome::Pending(..) => unreachable!("waiter moved into pending set"),
                         }
                     }
                     // The payload lease stays alive through resolution and
@@ -338,6 +400,8 @@ pub(crate) async fn run(
                 match item {
                     Some(Ok((job,PropagationAdmissionOutcome::Committed))) => Some(job),
                     Some(Ok((job,PropagationAdmissionOutcome::Failed))) => {
+                        // What the batch stored before it waited is still distributed.
+                        report_admitted(&state, None, Admitted { validated: Vec::new(), stored: job.stored });
                         if let Some(receipt)=job.receipt { drop(receipt.close_without_proof()); }
                         None
                     },
@@ -346,13 +410,16 @@ pub(crate) async fn run(
             },
             _ = worker_slots().acquire(), if !stopping && !ready.is_empty() && workers.len()<4 => None,
             packet=packets.recv(), if !stopping => match packet {
-                Some(packet) => { let link=packet.link_id(); let (data,receipt)=packet.into_parts(); Some(Job {link,data,receipt,_resource:None}) },
+                Some(packet) => { let link=packet.link_id(); let (data,receipt)=packet.into_parts(); Some(Job {link,data,receipt,_resource:None,remote:None,stored:Vec::new()}) },
                 None => { stopping=true; queues.clear(); ready.clear(); None },
             },
             event=resources.recv(), if !stopping => match event {
                 Some(LinkManagerAccountingEvent::ResourceCompletion(completion)) => {
                     let owner=owners.lock().ok().and_then(|mut owners|owners.remove(&completion.link_id));
-                    owner.map(|owner|Job {link:completion.link_id,data:Bytes::from(completion.data),receipt:None,_resource:Some(owner)})
+                    let remote=identities.lock().ok().and_then(|identities|identities.get(&completion.link_id).copied()).map(|identity|{
+                        rns_identity::destination::Destination::hash_from_name_and_identity(ratspeak_common::LXMF_PROPAGATION_APP_NAME, Some(&identity))
+                    });
+                    owner.map(|owner|Job {link:completion.link_id,data:Bytes::from(completion.data),receipt:None,_resource:Some(owner),remote,stored:Vec::new()})
                 },
                 Some(LinkManagerAccountingEvent::LinkClosed {link_id}) => {if let Ok(mut owners)=owners.lock(){owners.remove(&link_id);}None},
                 Some(LinkManagerAccountingEvent::ResourceEvent(LinkResourceEvent::Concluded {link_id,conclusion,direction:rns_runtime::link_manager::LinkResourceDirection::Inbound,..})) => {

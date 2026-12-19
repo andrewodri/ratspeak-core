@@ -394,6 +394,22 @@ async fn process_propagation_announce(state: &Arc<AppState>, event: AnnounceHand
                     rns_identity::name_hash::name_hash(LXMF_PROPAGATION_APP_NAME),
                     event.app_data.as_deref(),
                 );
+                // A hosted inbox peers as `received_announce` does while propagation is on.
+                if mgr.router.config.propagation_enabled
+                    && let (Some(peering), Some(app_data)) =
+                        (mgr.peering.as_mut(), event.app_data.as_deref())
+                {
+                    peering.on_propagation_announce(
+                        &mut mgr.router,
+                        lxmf_core::propagation_peering::PropagationAnnounce {
+                            destination_hash: event.destination_hash,
+                            public_key: event.public_key.as_ref(),
+                            app_data,
+                            hops: event.hops,
+                            is_path_response: event.is_path_response,
+                        },
+                    );
+                }
                 (identity_changed, router_changed)
             })
         })

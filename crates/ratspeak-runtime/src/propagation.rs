@@ -112,7 +112,7 @@ fn settings_of(identity: Option<&ActiveIdentitySnapshot>) -> (PropagationMode, b
     })
 }
 
-fn now_f64() -> f64 {
+pub(crate) fn now_f64() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

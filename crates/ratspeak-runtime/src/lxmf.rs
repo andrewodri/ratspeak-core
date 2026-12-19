@@ -1354,6 +1354,8 @@ pub struct LxmfManager {
     pub announce_ratspeak_usage: bool,
     /// Inboxes the hosted node always syncs with (Hosting › Chosen peers).
     pub chosen_peers: Vec<[u8; 16]>,
+    /// The hosted inbox's peering, as `lxmd`'s, once its store is open.
+    pub peering: Option<lxmf_core::propagation_peering::PropagationPeering>,
     delivery_ratchets: DeliveryRatchetState,
     /// Ratchet keys another copy of this identity announced, merged in when
     /// it was handed over, so what was sent to them still decrypts.
@@ -2684,6 +2686,7 @@ impl LxmfManager {
             status: String::new(),
             announce_ratspeak_usage: true,
             chosen_peers: Vec::new(),
+            peering: None,
             delivery_ratchets,
             imported_ratchets,
             delivery_stamps: AnnounceStamps::default(),
@@ -4169,12 +4172,18 @@ impl LxmfManager {
 
     pub fn get_propagation_status(&self) -> LxmfPropagationStatus {
         let node_hash = self.configured_propagation_node.map(hex::encode);
-        // Outbound peer sync is the hosting side's; a client inbox has none.
-        let sync_state = if self.propagation_client.is_some() {
-            "Idle".to_string()
-        } else {
-            "disabled".to_string()
-        };
+        // Outbound peer sync is the hosted inbox's, as lxmd's.
+        let sync_state = match self.peering.as_ref() {
+            Some(peering) if self.router.config.propagation_enabled => {
+                if peering.active_syncs() > 0 {
+                    "Syncing"
+                } else {
+                    "Idle"
+                }
+            }
+            _ => "disabled",
+        }
+        .to_string();
         let transfer_status = self
             .propagation_client
             .as_ref()
@@ -6247,6 +6256,14 @@ impl LxmfManager {
         // rotation at Python cadences) — process_outbound_with_inputs does
         // not drive it. Internally time-gated, safe at the 500 ms tick rate.
         self.router.run_jobs_tick();
+        // The peer jobs run while hosting; a sync in flight still concludes.
+        if let Some(peering) = self.peering.as_mut() {
+            if self.router.config.propagation_enabled {
+                peering.tick(&mut self.router, &self.outbound_medium, now);
+            } else {
+                peering.poll(&mut self.router, &self.outbound_medium, now);
+            }
+        }
         if now - self.last_router_cull > 300.0 {
             self.router.cull_stamp_costs();
             self.last_router_cull = now;
