@@ -78,6 +78,7 @@ pub fn ratspeak_ipc::owner::clear_turned_off(&std::path::Path) -> core::io::erro
 pub fn ratspeak_ipc::owner::holder(&std::path::Path) -> core::io::error::Result<ratspeak_ipc::owner::Holder>
 pub fn ratspeak_ipc::owner::mark_turned_off(&std::path::Path) -> core::io::error::Result<()>
 pub fn ratspeak_ipc::owner::process_alive(u32) -> bool
+pub fn ratspeak_ipc::owner::process_started(u32) -> core::option::Option<std::time::SystemTime>
 pub fn ratspeak_ipc::owner::read_failure(&std::path::Path) -> core::option::Option<ratspeak_ipc::owner::FailureRecord>
 pub fn ratspeak_ipc::owner::read_owner(&std::path::Path) -> core::option::Option<ratspeak_ipc::owner::OwnerRecord>
 pub fn ratspeak_ipc::owner::remove_failure(&std::path::Path) -> core::io::error::Result<()>

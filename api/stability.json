@@ -96,8 +96,8 @@
       "tier": "application-internal",
       "compatibility": "reviewed-snapshot",
       "snapshot": "api/snapshots/ratspeak-ipc.txt",
-      "itemCount": 268,
-      "sha256": "76f571a9616dcdc5079ad821045d6a11b5427990cca3a09a1b3571582b6f522b"
+      "itemCount": 269,
+      "sha256": "bb61e8846c55f29690aa3f2c878173726a359f3069f2211351d4f3650a59d3ac"
     },
     {
       "name": "ratspeak-ipc-client",

@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license-file = "LICENSE"
 rust-version = "1.90"
@@ -27,18 +27,18 @@ publish = false
 
 [workspace.dependencies]
 # --- From rsReticulum (sibling directory) ---
-rns-crypto = { path = "../rsReticulum/crates/rns-crypto", version = "~1.6.0" }
-rns-wire = { path = "../rsReticulum/crates/rns-wire", version = "~1.6.0" }
-rns-identity = { path = "../rsReticulum/crates/rns-identity", version = "~1.6.0" }
-rns-transport = { path = "../rsReticulum/crates/rns-transport", version = "~1.6.0" }
-rns-link = { path = "../rsReticulum/crates/rns-link", version = "~1.6.0" }
-rns-protocol = { path = "../rsReticulum/crates/rns-protocol", version = "~1.6.0" }
-rns-interface = { path = "../rsReticulum/crates/rns-interface", version = "~1.6.0" }
-rns-runtime = { path = "../rsReticulum/crates/rns-runtime", version = "~1.6.0" }
-rns-ratkey = { path = "../rsReticulum/crates/rns-ratkey", version = "~1.6.0" }
+rns-crypto = { path = "../rsReticulum/crates/rns-crypto", version = "~1.6.1" }
+rns-wire = { path = "../rsReticulum/crates/rns-wire", version = "~1.6.1" }
+rns-identity = { path = "../rsReticulum/crates/rns-identity", version = "~1.6.1" }
+rns-transport = { path = "../rsReticulum/crates/rns-transport", version = "~1.6.1" }
+rns-link = { path = "../rsReticulum/crates/rns-link", version = "~1.6.1" }
+rns-protocol = { path = "../rsReticulum/crates/rns-protocol", version = "~1.6.1" }
+rns-interface = { path = "../rsReticulum/crates/rns-interface", version = "~1.6.1" }
+rns-runtime = { path = "../rsReticulum/crates/rns-runtime", version = "~1.6.1" }
+rns-ratkey = { path = "../rsReticulum/crates/rns-ratkey", version = "~1.6.1" }
 
 # --- From rsLXMF (sibling directory) ---
-lxmf-core = { path = "../rsLXMF/crates/lxmf-core", version = "~1.6.0" }
+lxmf-core = { path = "../rsLXMF/crates/lxmf-core", version = "~1.6.1" }
 
 # --- From rsLXST (sibling directory) ---
 lxst-core = { path = "../rsLXST/crates/lxst-core", version = "0.6.0" }
@@ -49,17 +49,17 @@ lxst-telephony = { path = "../rsLXST/crates/lxst-telephony", version = "0.6.0" }
 # --- Internal crates ---
 # lrgp is an exact sibling source dependency; registry publication is out of scope.
 lrgp = { path = "../lrgp-rs", version = "0.4.3" }
-ratspeak-api = { path = "crates/ratspeak-api", version = "1.0.1" }
-ratspeak-bridge = { path = "crates/ratspeak-bridge", version = "1.0.1" }
-ratspeak-bridge-runtime = { path = "crates/ratspeak-bridge-runtime", version = "1.0.1" }
-ratspeak-common = { path = "crates/ratspeak-common", version = "1.0.1" }
-ratspeak-db = { path = "crates/ratspeak-db", version = "1.0.1" }
-ratspeak-diagnostics = { path = "crates/ratspeak-diagnostics", version = "1.0.1" }
-ratspeak-ipc = { path = "crates/ratspeak-ipc", version = "1.0.1" }
-ratspeak-ipc-client = { path = "crates/ratspeak-ipc-client", version = "1.0.1" }
-ratspeak-host = { path = "crates/ratspeak-host", version = "1.0.1" }
-ratspeak-host-macros = { path = "crates/ratspeak-host-macros", version = "1.0.1" }
-ratspeak-runtime = { path = "crates/ratspeak-runtime", version = "1.0.1" }
+ratspeak-api = { path = "crates/ratspeak-api", version = "1.0.2" }
+ratspeak-bridge = { path = "crates/ratspeak-bridge", version = "1.0.2" }
+ratspeak-bridge-runtime = { path = "crates/ratspeak-bridge-runtime", version = "1.0.2" }
+ratspeak-common = { path = "crates/ratspeak-common", version = "1.0.2" }
+ratspeak-db = { path = "crates/ratspeak-db", version = "1.0.2" }
+ratspeak-diagnostics = { path = "crates/ratspeak-diagnostics", version = "1.0.2" }
+ratspeak-ipc = { path = "crates/ratspeak-ipc", version = "1.0.2" }
+ratspeak-ipc-client = { path = "crates/ratspeak-ipc-client", version = "1.0.2" }
+ratspeak-host = { path = "crates/ratspeak-host", version = "1.0.2" }
+ratspeak-host-macros = { path = "crates/ratspeak-host-macros", version = "1.0.2" }
+ratspeak-runtime = { path = "crates/ratspeak-runtime", version = "1.0.2" }
 rsnode-update = { path = "crates/rsnode-update", version = "0.1.0" }
 
 # --- External dependencies ---

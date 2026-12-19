@@ -1,23 +1,23 @@
 {
   "schemaVersion": 1,
   "product": {
-    "displayVersion": "1.0.1",
-    "marketingVersion": "1.0.1",
+    "displayVersion": "1.0.2",
+    "marketingVersion": "1.0.2",
     "androidArtifactTargets": [
       "aarch64",
       "armv7",
       "x86_64"
     ],
     "platformBuilds": {
-      "androidVersionCode": 1102,
-      "iosBundleVersion": "1102"
+      "androidVersionCode": 1103,
+      "iosBundleVersion": "1103"
     },
     "predecessor": {
-      "displayVersion": "1.0.0",
-      "tag": "v1.0.0",
-      "commit": "e945c1200c895dd03b5d048cdb2e9699c004afda",
-      "androidVersionCode": 1101,
-      "iosBundleVersion": "1101"
+      "displayVersion": "1.0.1",
+      "tag": "v1.0.1",
+      "commit": "f55aa6a802d981b17b7cf4f6e57d90cd906e8d3c",
+      "androidVersionCode": 1102,
+      "iosBundleVersion": "1102"
     }
   },
   "toolchains": {
@@ -37,7 +37,7 @@
       "repository": "https://github.com/ratspeak/rsReticulum.git",
       "path": "../rsReticulum",
       "commit": "bff4d6384df2842bc0fd08d6048be19c8b6fc4c4",
-      "version": "1.6.0"
+      "version": "1.6.1"
     },
     {
       "id": "rslxmf",
@@ -45,7 +45,7 @@
       "repository": "https://github.com/ratspeak/rsLXMF.git",
       "path": "../rsLXMF",
       "commit": "86b65cd5551c51dafe201535cecbca75a009028d",
-      "version": "1.6.0"
+      "version": "1.6.1"
     },
     {
       "id": "rslxst",

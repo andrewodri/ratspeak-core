@@ -91,8 +91,8 @@ targets:
         # Whether Ratspeak is installed (canOpenURL), for the hand-off cards;
         # ratspeak-2 tells Ratspeak 2.0 from 1.x (`ios_group::MESSENGER_TWO_URL`).
         LSApplicationQueriesSchemes: [ratspeak, ratspeak-2]
-        CFBundleShortVersionString: 1.0.1
-        CFBundleVersion: "1102"
+        CFBundleShortVersionString: 1.0.2
+        CFBundleVersion: "1103"
     entitlements:
       path: ratspeak-core_iOS/ratspeak-core_iOS.entitlements
       properties:
@@ -150,8 +150,8 @@ targets:
       path: RatspeakCoreTunnel/Info.plist
       properties:
         CFBundleDisplayName: Ratspeak Core
-        CFBundleShortVersionString: 1.0.1
-        CFBundleVersion: "1102"
+        CFBundleShortVersionString: 1.0.2
+        CFBundleVersion: "1103"
         NSBluetoothAlwaysUsageDescription: Ratspeak Core uses Bluetooth to connect to radios and nearby phones when you turn them on.
         RatspeakAppGroup: group.$(RATSPEAK_BUNDLE_ID)
         NSExtension:

@@ -5,6 +5,23 @@ changes that materially affect how an artifact is reproduced.
 
 ## [Unreleased]
 
+## [1.0.2]
+
+### Added
+
+- Quit Ratspeak Core from the app menu on Mac (⌘Q).
+
+### Fixed and improved
+
+- Moving from Ratspeak 1.1 is faster and more reliable, including identities with a PIN and Offline Inboxes you hosted.
+- Offline Inboxes you host sync more smoothly with other inboxes, and Chosen peers gives you more control over who they sync with.
+- Offline Inbox downloads are faster.
+- Messages and attachments are more reliable on slow connections.
+
+### Build and compatibility
+
+- Built with rsReticulum 1.6.1 and rsLXMF 1.6.1.
+
 ## [1.0.1]
 
 If you use Ratspeak for sensitive or vital information, please take the time to understand the new architecture: your network is now managed entirely in the Ratspeak Core app, and Ratspeak, the messenger, is a companion app alongside it. This is a huge change, but it allows a more expansive application layer in the long run. [How Ratspeak Core works](https://docs.ratspeak.org/docs/ratspeak-core/overview)
