@@ -3079,6 +3079,8 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                     let offer_node = prop_node.clone();
                     let link_identities = link_mgr.link_identities_handle();
                     let prop_hosting_state = state.clone();
+                    let throttles = hosted_propagation::Throttles::default();
+                    let offer_throttles = throttles.clone();
 
                     // Precompute SHA-256(path)[..16] for cheap dispatch.
                     let offer_path_hash = {
@@ -3102,6 +3104,15 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                                     .and_then(|ids| ids.get(&link_id).copied());
                                 let identity_known = remote_identity_hash.is_some();
                                 let peer_hash = remote_identity_hash.unwrap_or([0u8; 16]);
+                                let is_throttled = remote_identity_hash.is_some_and(|identity| {
+                                    offer_throttles.is_throttled(
+                                        &rns_identity::destination::Destination::hash_from_name_and_identity(
+                                            LXMF_PROPAGATION_APP_NAME,
+                                            Some(&identity),
+                                        ),
+                                        std::time::Instant::now(),
+                                    )
+                                });
                                 let access_allowed = hosted_sync_allowed(
                                     &prop_hosting_state,
                                     remote_identity_hash.as_ref(),
@@ -3111,7 +3122,7 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                                     lxmf_core::propagation_node::OfferRequestContext {
                                         peer_hash,
                                         identity_known,
-                                        is_throttled: false,
+                                        is_throttled,
                                         access_allowed,
                                         local_identity_hash: Some(&local_identity_hash),
                                         remote_identity_hash: remote_identity_hash.as_ref(),
@@ -3204,11 +3215,12 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     let store_shutdown = prop_shutdown.clone();
+                    let (prop_command_tx, prop_command_rx) = tokio::sync::mpsc::channel(64);
                     ratspeak_common::session::spawn(async move {
                         tokio::select! {
                             biased;
                             _ = prop_shutdown.wait() => {}
-                            _ = link_mgr.run() => {}
+                            _ = link_mgr.run_with_commands(prop_command_rx) => {}
                         }
                     });
                     ratspeak_common::session::spawn(hosted_propagation::run(
@@ -3217,7 +3229,11 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                         pkt_rx,
                         accounting_rx,
                         resource_owners,
-                        sync_identities,
+                        hosted_propagation::LinkControl {
+                            identities: sync_identities,
+                            commands: prop_command_tx,
+                            throttles,
+                        },
                         store_shutdown,
                     ));
                 }

@@ -2,6 +2,7 @@
 //! proofs retain their transport-only meaning.
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use lxmf_core::propagation_node::{
@@ -11,7 +12,8 @@ use lxmf_core::propagation_node::{
 use rns_runtime::lifecycle::ShutdownSignal;
 use rns_runtime::link_manager::{InboundLinkPacket, LinkPacketReceipt, LinkPacketRejection};
 use rns_runtime::link_manager::{
-    LinkManager, LinkManagerAccountingEvent, LinkResourceConclusion, LinkResourceEvent,
+    LinkManager, LinkManagerAccountingEvent, LinkManagerCommand, LinkResourceConclusion,
+    LinkResourceEvent,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -24,6 +26,45 @@ pub(crate) struct ResourceOwner {
 }
 type ResourceOwners = Arc<Mutex<HashMap<[u8; 16], Arc<ResourceOwner>>>>;
 type LinkIdentities = Arc<Mutex<HashMap<[u8; 16], [u8; 16]>>>;
+
+/// Python `throttled_peers`: an identified sender of invalid stamps, by its
+/// propagation destination, is answered THROTTLED on `/offer` until the deadline.
+#[derive(Clone, Default)]
+pub(crate) struct Throttles(Arc<Mutex<HashMap<[u8; 16], Instant>>>);
+
+impl Throttles {
+    fn throttle(&self, remote: [u8; 16], now: Instant) {
+        if let Ok(mut throttles) = self.0.lock() {
+            throttles.retain(|_, until| *until > now);
+            throttles.insert(
+                remote,
+                now + Duration::from_secs(lxmf_core::constants::PN_STAMP_THROTTLE),
+            );
+        }
+    }
+
+    pub(crate) fn is_throttled(&self, remote: &[u8; 16], now: Instant) -> bool {
+        let Ok(mut throttles) = self.0.lock() else {
+            return false;
+        };
+        match throttles.get(remote) {
+            Some(until) if *until > now => true,
+            Some(_) => {
+                throttles.remove(remote);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+/// What the hosted ingest needs of the inbox's Links: who is on each, a way
+/// to tear one down, and the senders it throttles.
+pub(crate) struct LinkControl {
+    pub(crate) identities: LinkIdentities,
+    pub(crate) commands: mpsc::Sender<LinkManagerCommand>,
+    pub(crate) throttles: Throttles,
+}
 fn resource_slots() -> &'static Arc<Semaphore> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SLOTS.get_or_init(|| Arc::new(Semaphore::new(3)))
@@ -198,15 +239,16 @@ struct Job {
     /// Entries stored before the batch waited on another writer.
     stored: Vec<[u8; 32]>,
 }
-/// Messages in a batch: every validated one with its size, and those newly stored.
+/// Messages in a batch: every validated one with its size, those newly
+/// stored, and how many failed stamp validation.
 #[derive(Default)]
 struct Admitted {
     validated: Vec<([u8; 32], u64)>,
     stored: Vec<[u8; 32]>,
+    invalid: usize,
 }
 enum Outcome {
     Stored(Admitted),
-    InvalidStamp,
     Unavailable,
     Pending(PropagationAdmissionWaiter, Vec<[u8; 32]>),
 }
@@ -222,20 +264,20 @@ fn execute(node: &Arc<Mutex<PropagationNode>>, data: &Bytes) -> Outcome {
     ) else {
         return Outcome::Unavailable;
     };
-    // Validate the complete batch before reserving or publishing any entry.
-    let mut validated = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Some(blob) = ValidatedOpaquePropagationBlob::validate(entry, cost) else {
-            return Outcome::InvalidStamp;
-        };
-        validated.push(blob);
-    }
+    // validate_pn_stamps: each entry on its own, before any is reserved; the
+    // valid ones are stored and the rest counted.
+    let total = entries.len();
+    let validated = entries
+        .into_iter()
+        .filter_map(|entry| ValidatedOpaquePropagationBlob::validate(entry, cost))
+        .collect::<Vec<_>>();
     let mut admitted = Admitted {
         validated: validated
             .iter()
             .map(|blob| (blob.transient_id(), blob.len().saturating_sub(32) as u64))
             .collect(),
         stored: Vec::new(),
+        invalid: total - validated.len(),
     };
     for blob in validated {
         let plan = match node.lock() {
@@ -315,9 +357,14 @@ pub(crate) async fn run(
     mut packets: mpsc::Receiver<InboundLinkPacket>,
     mut resources: mpsc::UnboundedReceiver<LinkManagerAccountingEvent>,
     owners: ResourceOwners,
-    identities: LinkIdentities,
+    control: LinkControl,
     shutdown: ShutdownSignal,
 ) {
+    let LinkControl {
+        identities,
+        commands,
+        throttles,
+    } = control;
     let _host = active_hosts().clone().read_owned().await;
     if shutdown.is_triggered() {
         return;
@@ -377,18 +424,26 @@ pub(crate) async fn run(
                         continue;
                     } else { outcome };
                     let current = !stopping && !shutdown.is_triggered() && state.current_identity_session_generation()==generation && state.effective_propagation_hosting();
+                    let invalid = match &outcome { Outcome::Stored(admitted) => admitted.invalid, _ => 0 };
                     if current && let Outcome::Stored(admitted) = &mut outcome {
                         let mut admitted = std::mem::take(admitted);
                         admitted.stored.append(&mut job.stored);
                         report_admitted(&state, job.remote, admitted);
                     }
-                    if current && let Some(receipt)=job.receipt
-                    {
-                        match outcome {
-                            Outcome::Stored(_) => { drop(receipt.accept()); }
-                            Outcome::InvalidStamp => { drop(receipt.reject_and_close(LinkPacketRejection::InvalidPropagationStamp)); }
-                            Outcome::Unavailable => { drop(receipt.close_without_proof()); }
-                            Outcome::Pending(..) => unreachable!("waiter moved into pending set"),
+                    if current {
+                        match (job.receipt, outcome) {
+                            // propagation_packet: the valid ones stored, an invalid stamp rejects and closes.
+                            (Some(receipt), Outcome::Stored(_)) if invalid > 0 => { drop(receipt.reject_and_close(LinkPacketRejection::InvalidPropagationStamp)); }
+                            (Some(receipt), Outcome::Stored(_)) => { drop(receipt.accept()); }
+                            (Some(receipt), Outcome::Unavailable) => { drop(receipt.close_without_proof()); }
+                            (_, Outcome::Pending(..)) => unreachable!("waiter moved into pending set"),
+                            // propagation_resource_concluded: tear the Link down, throttle an identified sender.
+                            (None, Outcome::Stored(_)) if invalid > 0 => {
+                                tracing::info!(invalid, "hosted inbox transfer contained invalid stamps");
+                                drop(commands.try_send(LinkManagerCommand::CloseLink { link_id: job.link, reason: rns_link::link::CloseReason::DestinationClosed, send_teardown: true }));
+                                if let Some(remote) = job.remote { throttles.throttle(remote, Instant::now()); }
+                            }
+                            (None, _) => {}
                         }
                     }
                     // The payload lease stays alive through resolution and
@@ -401,7 +456,7 @@ pub(crate) async fn run(
                     Some(Ok((job,PropagationAdmissionOutcome::Committed))) => Some(job),
                     Some(Ok((job,PropagationAdmissionOutcome::Failed))) => {
                         // What the batch stored before it waited is still distributed.
-                        report_admitted(&state, None, Admitted { validated: Vec::new(), stored: job.stored });
+                        report_admitted(&state, None, Admitted { stored: job.stored, ..Admitted::default() });
                         if let Some(receipt)=job.receipt { drop(receipt.close_without_proof()); }
                         None
                     },
@@ -506,5 +561,84 @@ pub(crate) mod get_tests {
         state.bump_identity_session_generation();
         assert!(GetLease::acquire(&state, old).is_none());
         assert!(GetLease::acquire(&state, state.current_identity_session_generation()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod ingest_tests {
+    use super::*;
+    use lxmf_core::propagation_node::PropagationNodeConfig;
+    use lxmf_core::stamper::{StampControl, generate_stamp, stamp_valid};
+
+    fn entry(index: u8, valid: bool) -> Vec<u8> {
+        let mut data = vec![0xD0; 16];
+        data.resize(200, index);
+        let tid = rns_crypto::sha::full_hash(&data);
+        let stamp = if valid {
+            generate_stamp(&tid, 8.0, 0, &StampControl::default())
+                .unwrap()
+                .unwrap()
+                .0
+        } else {
+            (0u64..)
+                .map(|n| {
+                    let mut stamp = [0; 32];
+                    stamp[..8].copy_from_slice(&n.to_be_bytes());
+                    stamp
+                })
+                .find(|stamp| !stamp_valid(stamp, 8.0, &tid))
+                .unwrap()
+        };
+        [data, stamp.to_vec()].concat()
+    }
+
+    /// propagation_resource_concluded stores the entries whose stamps
+    /// validate and counts the rest.
+    #[test]
+    fn a_batch_with_an_invalid_stamp_stores_its_valid_entries() {
+        let storage = tempfile::tempdir().unwrap();
+        let node = Arc::new(Mutex::new(
+            PropagationNode::with_storage(
+                PropagationNodeConfig {
+                    min_stamp_cost: 8.0,
+                    ..Default::default()
+                },
+                [0xA1; 16],
+                storage.path().join("messages"),
+            )
+            .unwrap(),
+        ));
+        let (good, bad) = (entry(1, true), entry(2, false));
+        let batch = rmpv::Value::Array(vec![
+            rmpv::Value::F64(1.0),
+            rmpv::Value::Array(vec![
+                rmpv::Value::Binary(bad.clone()),
+                rmpv::Value::Binary(good.clone()),
+            ]),
+        ]);
+        let mut data = Vec::new();
+        rmpv::encode::write_value(&mut data, &batch).unwrap();
+        let Outcome::Stored(admitted) = execute(&node, &Bytes::from(data)) else {
+            panic!("the valid entry is stored");
+        };
+        let good_id = rns_crypto::sha::full_hash(&good[..good.len() - 32]);
+        assert_eq!(admitted.invalid, 1);
+        assert_eq!(admitted.stored, vec![good_id]);
+        assert_eq!(admitted.validated, vec![(good_id, 200)]);
+        assert!(node.lock().unwrap().contains(&good_id));
+        assert_eq!(node.lock().unwrap().message_count(), 1);
+    }
+
+    #[test]
+    fn a_throttled_sender_is_refused_until_pn_stamp_throttle_passes() {
+        let throttles = Throttles::default();
+        let now = Instant::now();
+        let after = Duration::from_secs(lxmf_core::constants::PN_STAMP_THROTTLE);
+        assert!(!throttles.is_throttled(&[1; 16], now));
+        throttles.throttle([1; 16], now);
+        assert!(throttles.is_throttled(&[1; 16], now + after - Duration::from_secs(1)));
+        assert!(!throttles.is_throttled(&[2; 16], now));
+        assert!(!throttles.is_throttled(&[1; 16], now + after));
+        assert!(throttles.0.lock().unwrap().is_empty());
     }
 }
