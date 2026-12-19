@@ -3202,8 +3202,8 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                             propagation::now_f64(),
                         ) {
                             Ok(peering) => manager.peering = Some(peering),
-                            Err(error) => tracing::warn!(
-                                %error,
+                            Err(_) => tracing::warn!(
+                                reason = "peer_store_unavailable",
                                 "hosted inbox peers unavailable; it serves clients without syncing"
                             ),
                         }

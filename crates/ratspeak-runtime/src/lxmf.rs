@@ -5796,7 +5796,7 @@ impl LxmfManager {
                 tracing::warn!(
                     dest = %crate::short_id(&dest_hex),
                     attempts,
-                    %error,
+                    code = DeliveryFailureReason::of_link_start(error).code(),
                     reason = "link_start_failed",
                     "outbound LXMF: failed to start Direct link delivery"
                 );
