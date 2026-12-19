@@ -36,7 +36,7 @@
       "name": "rsReticulum",
       "repository": "https://github.com/ratspeak/rsReticulum.git",
       "path": "../rsReticulum",
-      "commit": "4c01040d158e93f3028ba3d03186479b9dea719a",
+      "commit": "bff4d6384df2842bc0fd08d6048be19c8b6fc4c4",
       "version": "1.6.0"
     },
     {
@@ -44,7 +44,7 @@
       "name": "rsLXMF",
       "repository": "https://github.com/ratspeak/rsLXMF.git",
       "path": "../rsLXMF",
-      "commit": "1fe266964d6f4fc639e5ce48e783bee7858b1463",
+      "commit": "86b65cd5551c51dafe201535cecbca75a009028d",
       "version": "1.6.0"
     },
     {
