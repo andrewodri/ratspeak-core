@@ -14,8 +14,6 @@ pub(super) struct LinkKeySearches {
     ready: HashMap<[u8; 16], EphemeralKeys>,
     /// The node whose keys the inbox client holds for its next Link.
     download_keys_given: Option<[u8; 16]>,
-    /// The peer whose keys the sync task holds for its next Link.
-    sync_keys_given: Option<[u8; 16]>,
 }
 
 struct Search {
@@ -44,7 +42,6 @@ pub(super) enum DeferredStart {
         packed: Vec<u8>,
     },
     Download,
-    Sync,
 }
 
 impl DeferredStart {
@@ -53,7 +50,7 @@ impl DeferredStart {
             Self::Direct { message_id, .. } | Self::Propagated { message_id, .. } => {
                 Some(*message_id)
             }
-            Self::Download | Self::Sync => None,
+            Self::Download => None,
         }
     }
 }
@@ -67,8 +64,7 @@ impl LinkKeySearches {
     /// takes precedence over a download, which searches again afterwards.
     pub(super) fn defer(&mut self, dest: [u8; 16], start: DeferredStart) {
         if let Some(search) = self.pending.get_mut(&dest)
-            && (search.start.is_none()
-                || !matches!(start, DeferredStart::Download | DeferredStart::Sync))
+            && (search.start.is_none() || !matches!(start, DeferredStart::Download))
         {
             search.start = Some(start);
         }
@@ -191,35 +187,6 @@ impl LxmfManager {
         }
     }
 
-    /// Before the sync task links to `node`, search its keys; `false` holds
-    /// the task back while the search runs.
-    pub(super) fn prepare_sync_link_keys(&mut self) -> bool {
-        let Some(node) = self.propagation_sync.as_ref().and_then(|sync| {
-            (sync.state == lxmf_core::propagation_sync::SyncTaskState::PathRequested)
-                .then(|| sync.node_dest_hash())
-                .flatten()
-        }) else {
-            self.link_keys.sync_keys_given = None;
-            return true;
-        };
-        if self.link_keys.sync_keys_given == Some(node) {
-            return true;
-        }
-        match self.link_request_keys(node) {
-            None => {
-                self.link_keys.defer(node, DeferredStart::Sync);
-                false
-            }
-            Some(keys) => {
-                if let Some(sync) = self.propagation_sync.as_mut() {
-                    sync.provide_link_request_keys(node, keys);
-                    self.link_keys.sync_keys_given = Some(node);
-                }
-                true
-            }
-        }
-    }
-
     fn still_linking(&self, node: [u8; 16], start: &DeferredStart) -> bool {
         match start {
             DeferredStart::Download => {
@@ -229,10 +196,6 @@ impl LxmfManager {
                             == lxmf_core::propagation_client::PropagationClientState::PathRequested
                     })
             }
-            DeferredStart::Sync => self.propagation_sync.as_ref().is_some_and(|sync| {
-                sync.state == lxmf_core::propagation_sync::SyncTaskState::PathRequested
-                    && sync.node_dest_hash() == Some(node)
-            }),
             DeferredStart::Direct { .. } | DeferredStart::Propagated { .. } => true,
         }
     }
@@ -270,15 +233,6 @@ impl LxmfManager {
                         self.link_keys.ready.insert(dest, keys);
                     }
                     Some(_) => {}
-                    None if matches!(start, DeferredStart::Sync) => {
-                        tracing::info!(
-                            node = %crate::short_id(&hex::encode(dest)),
-                            "link request stamp generation failed for peer sync"
-                        );
-                        if let Some(sync) = self.propagation_sync.as_mut() {
-                            sync.state = lxmf_core::propagation_sync::SyncTaskState::Failed;
-                        }
-                    }
                     None => {
                         tracing::info!(
                             node = %crate::short_id(&hex::encode(dest)),
@@ -325,7 +279,7 @@ impl LxmfManager {
                     LinkDeliveryPlan::StartLink { hops },
                     results,
                 ),
-                DeferredStart::Download | DeferredStart::Sync => {}
+                DeferredStart::Download => {}
                 DeferredStart::Propagated { hops, packed, .. } => {
                     self.ready_propagation.insert(message_id, packed);
                     self.deliver_propagated_over_link(
@@ -348,21 +302,16 @@ mod tests {
     #[test]
     fn keys_found_after_the_client_stopped_linking_are_dropped() {
         let mut mgr = test_manager();
-        for (node, start) in [
-            ([1; 16], DeferredStart::Download),
-            ([2; 16], DeferredStart::Sync),
-        ] {
-            let (reply_tx, reply) = oneshot::channel();
-            assert!(reply_tx.send(Ok(EphemeralKeys::generate())).is_ok());
-            mgr.link_keys.pending.insert(
-                node,
-                Search {
-                    start: Some(start),
-                    reply,
-                    _cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
-                },
-            );
-        }
+        let (reply_tx, reply) = oneshot::channel();
+        assert!(reply_tx.send(Ok(EphemeralKeys::generate())).is_ok());
+        mgr.link_keys.pending.insert(
+            [1; 16],
+            Search {
+                start: Some(DeferredStart::Download),
+                reply,
+                _cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
+            },
+        );
         mgr.poll_link_key_searches(0.0, &mut Vec::new());
         assert!(mgr.link_keys.pending.is_empty());
         assert!(mgr.link_keys.ready.is_empty());

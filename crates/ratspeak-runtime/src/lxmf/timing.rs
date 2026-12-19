@@ -43,10 +43,7 @@ impl LxmfManager {
             ld.set_link_request_stamper(stamper.clone());
         }
         if let Some(client) = self.propagation_client.as_mut() {
-            client.set_link_request_stamper(stamper.clone());
-        }
-        if let Some(sync) = self.propagation_sync.as_mut() {
-            sync.set_link_request_stamper(stamper);
+            client.set_link_request_stamper(stamper);
         }
     }
 

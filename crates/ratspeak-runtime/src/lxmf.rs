@@ -1531,7 +1531,6 @@ pub struct LxmfManager {
     opportunistic_in_flight: HashMap<[u8; 32], PendingOpportunisticDelivery>,
     opportunistic_proofs: HashMap<[u8; 32], packet_delivery::ProofOwner>,
     packet_delivery_rtts: Vec<(String, Duration)>,
-    pub propagation_sync: Option<lxmf_core::propagation_sync::PropagationSyncTask>,
     pub propagation_client: Option<lxmf_core::propagation_client::PropagationClient>,
     delivery_limit_kb: f64,
     last_propagation_check: f64,
@@ -2857,7 +2856,6 @@ impl LxmfManager {
             opportunistic_in_flight: HashMap::new(),
             opportunistic_proofs: HashMap::new(),
             packet_delivery_rtts: Vec::new(),
-            propagation_sync: None,
             propagation_client: None,
             delivery_limit_kb: lxmf_core::constants::DELIVERY_LIMIT as f64,
             last_propagation_check: 0.0,
@@ -4320,9 +4318,9 @@ impl LxmfManager {
 
     pub fn get_propagation_status(&self) -> LxmfPropagationStatus {
         let node_hash = self.configured_propagation_node.map(hex::encode);
-        let sync_state = if let Some(ref sync) = self.propagation_sync {
-            let state = format!("{:?}", sync.state);
-            state
+        // Outbound peer sync is the hosting side's; a client inbox has none.
+        let sync_state = if self.propagation_client.is_some() {
+            "Idle".to_string()
         } else {
             "disabled".to_string()
         };
@@ -4564,7 +4562,6 @@ impl LxmfManager {
                 self.router.unpeer(&prev);
             }
             self.router.set_outbound_propagation_node(None);
-            self.stop_propagation_sync();
             self.propagation_client = None;
         }
     }
@@ -4573,7 +4570,6 @@ impl LxmfManager {
         self.client_propagation_enabled = enabled;
         if !enabled {
             self.router.set_outbound_propagation_node(None);
-            self.stop_propagation_sync();
             self.propagation_client = None;
         }
         if let Ok(conn) = db_pool.get() {
@@ -4589,7 +4585,6 @@ impl LxmfManager {
         self.router.set_outbound_propagation_node(Some(dest));
         // Messages that wait for an Offline Inbox can go again.
         self.wakes.inbox_selected = true;
-        self.start_propagation_sync(dest);
 
         // Register as router peer (static_peers blocks LRU rotation).
         self.router
@@ -6521,14 +6516,6 @@ impl LxmfManager {
 
         results.extend(self.process_delivery_events());
 
-        let sync_keys_ready = self.prepare_sync_link_keys();
-        if let Some(ref mut ps) = self.propagation_sync {
-            ps.drain_events(&self.known_identities);
-            if sync_keys_ready {
-                ps.tick();
-            }
-        }
-
         let mut downloaded = Vec::new();
         let download_keys_ready = self
             .router
@@ -6660,30 +6647,6 @@ impl LxmfManager {
             filtered.push((msg_id, step));
         }
         filtered
-    }
-
-    pub fn start_propagation_sync(&mut self, node_dest_hash: [u8; 16]) {
-        let transport_tx = match &self.router.transport_tx {
-            Some(tx) => tx.clone(),
-            None => return,
-        };
-
-        let mut task = lxmf_core::propagation_sync::PropagationSyncTask::new(
-            transport_tx,
-            self.lxmf_dest_hash,
-        );
-        task.set_link_request_stamper(self.link_owner_stamper());
-        task.set_node(node_dest_hash);
-        self.propagation_sync = Some(task);
-        tracing::info!(
-            node = %crate::short_id(&hex::encode(node_dest_hash)),
-            "propagation sync enabled"
-        );
-    }
-
-    pub fn stop_propagation_sync(&mut self) {
-        self.propagation_sync = None;
-        tracing::info!("propagation sync disabled");
     }
 
     pub fn take_downloaded_propagation_messages(&mut self) -> Vec<DownloadedPropagationMessage> {
