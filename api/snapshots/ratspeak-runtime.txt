@@ -148,8 +148,8 @@ pub ratspeak_runtime::activity::producer::DeliveryFailureReason::WaitExpired
 impl ratspeak_runtime::activity::producer::DeliveryFailureReason
 pub const fn ratspeak_runtime::activity::producer::DeliveryFailureReason::can_wait(self) -> bool
 pub const fn ratspeak_runtime::activity::producer::DeliveryFailureReason::code(self) -> &'static str
-pub fn ratspeak_runtime::activity::producer::DeliveryFailureReason::of_link_failure(&str, bool) -> Self
-pub const fn ratspeak_runtime::activity::producer::DeliveryFailureReason::of_link_start(lxmf_core::link_delivery::LinkDeliveryStartError) -> Self
+pub const fn ratspeak_runtime::activity::producer::DeliveryFailureReason::of_link_failure(lxmf_core::delivery_links::DeliveryFailure, bool) -> Self
+pub const fn ratspeak_runtime::activity::producer::DeliveryFailureReason::of_link_start(lxmf_core::delivery_links::DeliveryStartError) -> Self
 pub enum ratspeak_runtime::activity::producer::HubModerationAction
 pub ratspeak_runtime::activity::producer::HubModerationAction::Ban
 pub ratspeak_runtime::activity::producer::HubModerationAction::Deop
@@ -1583,6 +1583,7 @@ pub ratspeak_runtime::lxmf::LxmfManager::chosen_peers: alloc::vec::Vec<[u8; 16]>
 pub ratspeak_runtime::lxmf::LxmfManager::client_propagation_enabled: bool
 pub ratspeak_runtime::lxmf::LxmfManager::configured_propagation_node: core::option::Option<[u8; 16]>
 pub ratspeak_runtime::lxmf::LxmfManager::data_dir: std::path::PathBuf
+pub ratspeak_runtime::lxmf::LxmfManager::delivery_links: core::option::Option<lxmf_core::delivery_links::DeliveryLinks>
 pub ratspeak_runtime::lxmf::LxmfManager::delivery_tx: core::option::Option<tokio::sync::mpsc::bounded::Sender<rns_transport::link_messages::DestinationEvent>>
 pub ratspeak_runtime::lxmf::LxmfManager::display_name: alloc::string::String
 pub ratspeak_runtime::lxmf::LxmfManager::identity: rns_identity::identity::Identity
@@ -1590,13 +1591,12 @@ pub ratspeak_runtime::lxmf::LxmfManager::identity_hash: alloc::string::String
 pub ratspeak_runtime::lxmf::LxmfManager::is_hardware: bool
 pub ratspeak_runtime::lxmf::LxmfManager::keep_trying: bool
 pub ratspeak_runtime::lxmf::LxmfManager::known_identities: std::collections::hash::map::HashMap<alloc::string::String, [u8; 64]>
-pub ratspeak_runtime::lxmf::LxmfManager::link_delivery: core::option::Option<lxmf_core::link_delivery::LinkDeliveryManager>
 pub ratspeak_runtime::lxmf::LxmfManager::lxmf_dest_hash: [u8; 16]
 pub ratspeak_runtime::lxmf::LxmfManager::lxmf_hash: alloc::string::String
 pub ratspeak_runtime::lxmf::LxmfManager::lxmf_storage_dir: std::path::PathBuf
+pub ratspeak_runtime::lxmf::LxmfManager::peering: core::option::Option<lxmf_core::propagation_peering::PropagationPeering>
 pub ratspeak_runtime::lxmf::LxmfManager::propagation_client: core::option::Option<lxmf_core::propagation_client::PropagationClient>
 pub ratspeak_runtime::lxmf::LxmfManager::propagation_dest_hash: [u8; 16]
-pub ratspeak_runtime::lxmf::LxmfManager::propagation_sync: core::option::Option<lxmf_core::propagation_sync::PropagationSyncTask>
 pub ratspeak_runtime::lxmf::LxmfManager::router: lxmf_core::router::LxmRouter
 pub ratspeak_runtime::lxmf::LxmfManager::status: alloc::string::String
 impl ratspeak_runtime::lxmf::LxmfManager
@@ -1712,8 +1712,6 @@ pub fn ratspeak_runtime::lxmf::LxmfManager::set_runtime_propagation_node(&mut se
 pub fn ratspeak_runtime::lxmf::LxmfManager::set_status(&mut self, &str)
 pub fn ratspeak_runtime::lxmf::LxmfManager::stamping_messages(&self, &std::collections::hash::set::HashSet<[u8; 32]>, &std::collections::hash::set::HashSet<[u8; 16]>) -> std::collections::hash::map::HashMap<[u8; 32], (ratspeak_api::messaging::MessageStamping, core::option::Option<[u8; 16]>)>
 pub fn ratspeak_runtime::lxmf::LxmfManager::start_propagation_check(&mut self, f64) -> bool
-pub fn ratspeak_runtime::lxmf::LxmfManager::start_propagation_sync(&mut self, [u8; 16])
-pub fn ratspeak_runtime::lxmf::LxmfManager::stop_propagation_sync(&mut self)
 pub fn ratspeak_runtime::lxmf::LxmfManager::take_delivery_failure_updates(&mut self) -> alloc::vec::Vec<ratspeak_runtime::lxmf::LxmfDeliveryFailureUpdate>
 pub fn ratspeak_runtime::lxmf::LxmfManager::take_delivery_progress_updates(&mut self) -> alloc::vec::Vec<ratspeak_runtime::lxmf::LxmfDeliveryProgressUpdate>
 pub fn ratspeak_runtime::lxmf::LxmfManager::take_downloaded_propagation_messages(&mut self) -> alloc::vec::Vec<lxmf_core::admission::DownloadedPropagationMessage>
