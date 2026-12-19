@@ -60,9 +60,9 @@ impl LxmfManager {
             || self.deferred_failures.contains_key(&hash)
             || self.resumable.iter().any(|send| send.message_id == hash)
             || self
-                .link_delivery
+                .delivery_links
                 .as_ref()
-                .is_some_and(|delivery| delivery.message_timeout_window(hash).is_some())
+                .is_some_and(|links| links.owns(&hash))
     }
 
     /// Whether a packet already sent for the message can still be proven.
@@ -109,10 +109,10 @@ impl LxmfManager {
         }) {
             return true;
         }
-        self.link_delivery
+        // The runtime Link bounds each delivery the pool carries.
+        self.delivery_links
             .as_ref()
-            .and_then(|delivery| delivery.message_timeout_window(hash))
-            .is_some_and(|(started, timeout)| now.saturating_duration_since(started) < timeout)
+            .is_some_and(|links| links.owns(&hash))
     }
     pub(crate) fn take_packet_delivery_rtts(&mut self) -> Vec<(String, Duration)> {
         std::mem::take(&mut self.packet_delivery_rtts)
@@ -342,156 +342,33 @@ mod tests {
         assert!(!mgr.has_bounded_protocol_wait_at(&id, at + Duration::from_secs(10)));
     }
 
-    #[test]
-    fn slow_resource_owner_outlives_message_age_but_not_its_finite_owner_envelope() {
-        use lxmf_core::link_delivery::{BackchannelSendReceipt, LinkDeliveryManager};
+    #[tokio::test]
+    async fn a_delivery_the_pool_carries_is_a_bounded_wait() {
         let mut mgr = test_manager();
         let (tx, _rx) = mpsc::channel(16);
-        let (commands, mut requests) = mpsc::channel(16);
-        let mut delivery = LinkDeliveryManager::new(tx, None, None);
-        delivery.set_backchannel_sender(commands);
+        mgr.router.set_transport(tx);
+        let (commands, _requests) = mpsc::channel(16);
         let dest = [0xA7; 16];
-        let link = [0xB7; 16];
-        let resource = [0xC7; 32];
-        delivery.register_backchannel(dest, link);
+        assert!(mgr.ensure_link_delivery_manager());
+        mgr.delivery_links.as_mut().unwrap().register_backchannel(
+            dest,
+            rns_runtime::link_handle::LinkHandle::responder(commands, [0xB7; 16]),
+        );
         let message = mgr
-            .create_final_message(
-                &hex::encode(dest),
-                "slow resource",
-                "",
-                DeliveryMethod::Direct,
-            )
+            .create_final_message(&hex::encode(dest), "slow", "", DeliveryMethod::Direct)
             .unwrap();
         let hash = message.message_id();
-        delivery.start_backchannel_delivery(message, dest).unwrap();
-        requests
-            .try_recv()
+        mgr.delivery_links
+            .as_mut()
             .unwrap()
-            .result_tx
-            .send(Ok(BackchannelSendReceipt::Resource {
-                link_id: link,
-                resource_hash: resource,
-            }))
+            .start_direct(message)
             .unwrap();
-        delivery.tick();
-        // Move the observation clock forward instead of assuming the host's
-        // monotonic epoch is already 500 seconds old (fresh Windows runners).
-        let started = Instant::now();
-        let now = started + Duration::from_secs(500);
-        assert!(delivery.observe_backchannel_resource_wait(
-            link,
-            resource,
-            started,
-            Duration::from_secs(600)
-        ));
-        mgr.link_delivery = Some(delivery);
-        assert!(
-            mgr.has_bounded_protocol_wait_at(&hex::encode(hash), now),
-            "healthy finite slow owner survives three-minute message age"
-        );
-        let (owner_started, owner_timeout) = mgr
-            .link_delivery
-            .as_ref()
-            .unwrap()
-            .message_timeout_window(hash)
-            .unwrap();
-        let owner_deadline = owner_started + owner_timeout;
-        assert!(mgr.has_bounded_protocol_wait_at(
-            &hex::encode(hash),
-            owner_deadline - Duration::from_millis(1)
-        ));
-        assert!(!mgr.has_bounded_protocol_wait_at(&hex::encode(hash), owner_deadline));
-        assert!(
-            !mgr.has_bounded_protocol_wait_at(&hex::encode([0; 32]), now),
-            "unowned message gets no exemption"
-        );
-        let delivery = mgr.link_delivery.as_mut().unwrap();
-        assert!(!delivery.observe_backchannel_resource_wait(
-            [0xF7; 16],
-            resource,
-            now,
-            Duration::from_secs(600)
-        ));
-        assert!(delivery.observe_backchannel_resource_wait(
-            link,
-            resource,
-            started + Duration::from_secs(100),
-            Duration::from_secs(300)
-        ));
-        assert!(
-            mgr.has_bounded_protocol_wait_at(&hex::encode(hash), now),
-            "finite observation allowance protects an in-transit progress renewal"
-        );
-        assert!(
-            mgr.link_delivery
-                .as_mut()
-                .unwrap()
-                .observe_backchannel_resource_wait(
-                    link,
-                    resource,
-                    started + Duration::from_secs(200),
-                    Duration::from_secs(100)
-                )
-        );
-        assert!(
-            !mgr.has_bounded_protocol_wait_at(&hex::encode(hash), now),
-            "expired owner must not become an infinite watchdog exemption"
-        );
-        assert!(
-            mgr.link_delivery
-                .as_mut()
-                .unwrap()
-                .observe_backchannel_resource_wait(link, resource, now, Duration::from_secs(600))
-        );
-        assert!(mgr.has_bounded_protocol_wait_at(&hex::encode(hash), now));
+        let later = Instant::now() + Duration::from_secs(500);
+        // The runtime Link, not a message age, bounds what it carries.
+        assert!(mgr.has_bounded_protocol_wait_at(&hex::encode(hash), later));
+        assert!(!mgr.has_bounded_protocol_wait_at(&hex::encode([0; 32]), later));
         assert!(mgr.cancel_outbound_message(&hex::encode(hash)));
-        assert!(!mgr.has_bounded_protocol_wait_at(&hex::encode(hash), now));
-    }
-
-    #[test]
-    fn backchannel_packet_watchdog_uses_original_proof_clock_not_observation_time() {
-        use lxmf_core::link_delivery::{BackchannelSendReceipt, LinkDeliveryManager};
-        let mut mgr = test_manager();
-        let (tx, _rx) = mpsc::channel(16);
-        let (commands, mut requests) = mpsc::channel(16);
-        let mut delivery = LinkDeliveryManager::new(tx, None, None);
-        delivery.set_backchannel_sender(commands);
-        let dest = [0xA8; 16];
-        let link = [0xB8; 16];
-        let packet = [0xC8; 32];
-        delivery.register_backchannel(dest, link);
-        let message = mgr
-            .create_final_message(&hex::encode(dest), "packet", "", DeliveryMethod::Direct)
-            .unwrap();
-        let hash = message.message_id();
-        delivery.start_backchannel_delivery(message, dest).unwrap();
-        requests
-            .try_recv()
-            .unwrap()
-            .result_tx
-            .send(Ok(BackchannelSendReceipt::Packet {
-                link_id: link,
-                packet_hash: packet,
-            }))
-            .unwrap();
-        delivery.tick();
-        let started = Instant::now();
-        assert!(delivery.observe_backchannel_packet_wait(
-            link,
-            packet,
-            started,
-            Duration::from_secs(12),
-            false,
-            None
-        ));
-        mgr.link_delivery = Some(delivery);
-        assert!(
-            !mgr.has_bounded_protocol_wait_at(
-                &hex::encode(hash),
-                started + Duration::from_secs(20)
-            ),
-            "a delayed observation cannot restart a proof timeout"
-        );
+        assert!(!mgr.has_bounded_protocol_wait_at(&hex::encode(hash), later));
     }
 
     fn packet() -> (LxmfManager, [u8; 32], mpsc::Receiver<TransportMessage>) {

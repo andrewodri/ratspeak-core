@@ -223,21 +223,57 @@ fn inbound_resource_admission_bytes(
     Some(limit_bytes.max(rns_protocol::resource::MAX_EFFICIENT_SIZE + 1))
 }
 
-fn admit_inbound_lxmf_resource(
-    state: &Arc<AppState>,
+/// An inbound Resource offer as the admission check sees it.
+struct InboundResourceOffer {
     link_id: [u8; 16],
-    advertisement: &rns_protocol::resource_adv::ResourceAdvertisement,
-) -> bool {
+    resource_hash: [u8; 32],
+    original_hash: [u8; 32],
+    data_size: usize,
+    total_segments: usize,
+}
+
+impl InboundResourceOffer {
+    fn advertised(
+        link_id: [u8; 16],
+        advertisement: &rns_protocol::resource_adv::ResourceAdvertisement,
+    ) -> Self {
+        Self {
+            link_id,
+            resource_hash: advertisement.resource_hash,
+            original_hash: advertisement.original_hash,
+            data_size: advertisement.data_size,
+            total_segments: advertisement.total_segments,
+        }
+    }
+
+    /// An offer on an outbound delivery Link names its logical Resource.
+    fn on_delivery_link(offer: &lxmf_core::delivery_links::InboundResourceOffer) -> Self {
+        Self {
+            link_id: offer.link_id,
+            resource_hash: offer.resource_id,
+            original_hash: offer.resource_id,
+            data_size: offer.data_size,
+            total_segments: offer.total_segments,
+        }
+    }
+}
+
+fn admit_inbound_lxmf_resource(state: &Arc<AppState>, offer: InboundResourceOffer) -> bool {
+    let InboundResourceOffer {
+        link_id,
+        resource_hash,
+        original_hash,
+        data_size,
+        total_segments,
+    } = offer;
     let limit = state.lxmf_delivery_limit_bytes();
-    if let Some(admission_bytes) = inbound_resource_admission_bytes(
-        advertisement.data_size,
-        advertisement.total_segments,
-        limit,
-    ) {
+    if let Some(admission_bytes) =
+        inbound_resource_admission_bytes(data_size, total_segments, limit)
+    {
         match state.admit_inbound_attachment_resource(
             link_id,
-            advertisement.resource_hash,
-            advertisement.original_hash,
+            resource_hash,
+            original_hash,
             admission_bytes,
         ) {
             Ok(()) => return true,
@@ -253,7 +289,7 @@ fn admit_inbound_lxmf_resource(
                     Ok(producer::lxmf_inbound_rejected(
                         producer::LxmfInboundRejected {
                             link: producer::LinkId::new(link_id),
-                            encoded_bytes: advertisement.data_size as u64,
+                            encoded_bytes: data_size as u64,
                             max_message_bytes: limit as u64,
                             reason,
                         },
@@ -261,7 +297,7 @@ fn admit_inbound_lxmf_resource(
                 });
                 tracing::warn!(
                     link = %short_id(&hex::encode(link_id)),
-                    encoded_bytes = advertisement.data_size,
+                    encoded_bytes = data_size,
                     reason = ?refusal,
                     "rejected inbound LXMF Resource for bounded memory admission"
                 );
@@ -275,7 +311,7 @@ fn admit_inbound_lxmf_resource(
         Ok(producer::lxmf_inbound_rejected(
             producer::LxmfInboundRejected {
                 link: producer::LinkId::new(link_id),
-                encoded_bytes: advertisement.data_size as u64,
+                encoded_bytes: data_size as u64,
                 max_message_bytes: limit as u64,
                 reason: producer::LxmfInboundRejectionReason::SizeLimit,
             },
@@ -283,7 +319,7 @@ fn admit_inbound_lxmf_resource(
     });
     tracing::warn!(
         link = %short_id(&hex::encode(link_id)),
-        encoded_bytes = advertisement.data_size,
+        encoded_bytes = data_size,
         max_message_bytes = limit,
         reason = "size_limit",
         "rejected inbound LXMF Resource advertisement"
@@ -3209,7 +3245,10 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                     lxmf_link_mgr
                         .set_resource_strategy(rns_runtime::prelude::ResourceStrategy::AcceptApp);
                     lxmf_link_mgr.set_resource_accept_handler(move |link_id, advertisement| {
-                        admit_inbound_lxmf_resource(&admission_state, link_id, advertisement)
+                        admit_inbound_lxmf_resource(
+                            &admission_state,
+                            InboundResourceOffer::advertised(link_id, advertisement),
+                        )
                     });
                     let lxmf_link_identities = lxmf_link_mgr.link_identities_handle();
 
@@ -3253,11 +3292,10 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                         && let Some(mgr) = lxmf.as_mut()
                     {
                         mgr.set_direct_inbound_resource_handlers(
-                            move |link_id, advertisement| {
+                            move |offer| {
                                 admit_inbound_lxmf_resource(
                                     &direct_admission_state,
-                                    link_id,
-                                    advertisement,
+                                    InboundResourceOffer::on_delivery_link(offer),
                                 )
                             },
                             move |link_id, resource_id| {

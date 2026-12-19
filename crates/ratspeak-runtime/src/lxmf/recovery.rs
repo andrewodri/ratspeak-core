@@ -8,17 +8,13 @@ const RECOVERY_WAIT_LIMIT: Duration = Duration::from_secs(10);
 const OWNER_RETIREMENT_POLLS: usize = 16;
 const OWNER_RETIREMENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-pub(super) fn failure_invalidates_route(reason: &str) -> bool {
+pub(super) fn failure_invalidates_route(
+    failure: lxmf_core::delivery_links::DeliveryFailure,
+) -> bool {
+    use lxmf_core::delivery_links::DeliveryFailure::*;
     matches!(
-        reason,
-        "link establishment timeout"
-            | "link closed"
-            | "delivery timeout"
-            | "backchannel delivery timeout"
-            | "resource advertisement timed out"
-            | "resource part requests timed out"
-            | "resource proof timed out"
-            | "resource transfer timed out"
+        failure,
+        LinkNotEstablished | LinkClosed | ProofTimedOut | ResourceFailed
     )
 }
 
@@ -396,29 +392,18 @@ mod tests {
     const RADIO_WAIT: Duration = Duration::from_secs(10);
 
     #[test]
-    fn only_network_failures_authorize_exact_route_invalidation() {
-        for reason in [
-            "delivery timeout",
-            "backchannel delivery timeout",
-            "resource advertisement timed out",
-            "resource part requests timed out",
-            "resource proof timed out",
-            "resource transfer timed out",
-            "link closed",
+    fn link_failures_that_drop_the_route() {
+        use lxmf_core::delivery_links::DeliveryFailure::*;
+        for failure in [
+            LinkNotEstablished,
+            LinkClosed,
+            ProofTimedOut,
+            ResourceFailed,
         ] {
-            assert!(failure_invalidates_route(reason), "{reason}");
+            assert!(failure_invalidates_route(failure), "{failure:?}");
         }
-        for reason in [
-            "transport full",
-            "backchannel send command timeout",
-            "resource cancelled",
-            "resource transfer cancelled",
-            "cancelled",
-            "rejected",
-            "Link endpoint binding failed",
-            "shared_recovery_authentication",
-        ] {
-            assert!(!failure_invalidates_route(reason), "{reason}");
+        for failure in [ResourceRejected, QueueFull, PackFailed] {
+            assert!(!failure_invalidates_route(failure), "{failure:?}");
         }
     }
 

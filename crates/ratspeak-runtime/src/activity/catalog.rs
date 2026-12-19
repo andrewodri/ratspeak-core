@@ -11,7 +11,7 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use lxmf_core::link_delivery::{LinkDeliveryStartError, is_retryable_link_delivery_failure};
+use lxmf_core::delivery_links::{DeliveryFailure, DeliveryStartError};
 pub use ratspeak_common::delivery::WakeCause;
 
 use super::classified::{
@@ -2893,52 +2893,23 @@ impl DeliveryFailureReason {
 
     /// Classifies a link delivery failure. `deposit` marks a send to an
     /// Offline Inbox node, whose refusal is the node's, not the recipient's.
-    pub fn of_link_failure(reason: &str, deposit: bool) -> Self {
-        let endpoint = reason
-            .strip_prefix("Link endpoint terminated: ")
-            .or_else(|| {
-                reason
-                    .strip_prefix("Link endpoint send rejected: Terminated(")?
-                    .strip_suffix(')')
-            });
-        let name = match (reason, endpoint) {
-            (_, Some("InterfaceRemoved" | "InterfaceClosed" | "InterfaceOffline")) => {
-                Self::NoInterface
-            }
-            (_, Some(_)) | ("link closed" | "link not found" | "link is not active", None) => {
-                Self::LinkClosed
-            }
-            ("link establishment timeout", None) => Self::LinkNotEstablished,
-            ("resource rejected", None) if deposit => Self::InboxRejected,
-            ("resource rejected" | "delivery failed", None) => Self::ResourceFailed,
-            (
-                "delivery timeout" | "backchannel delivery timeout" | "direct fallback timeout",
-                None,
-            ) => Self::ProofTimedOut,
-            ("resource transfer build failed" | "link packet encryption failed", None) => {
-                Self::PreparationFailed
-            }
-            _ => Self::TransportFailed,
-        };
-        // rsLXMF's retry list alone says whether a link failure is the network's.
-        let retryable = is_retryable_link_delivery_failure(reason);
-        if name.can_wait() == retryable {
-            name
-        } else if retryable {
-            Self::LinkInterrupted
-        } else {
-            Self::TransportFailed
+    pub const fn of_link_failure(failure: DeliveryFailure, deposit: bool) -> Self {
+        match failure {
+            DeliveryFailure::LinkNotEstablished => Self::LinkNotEstablished,
+            DeliveryFailure::LinkClosed => Self::LinkClosed,
+            DeliveryFailure::ProofTimedOut => Self::ProofTimedOut,
+            DeliveryFailure::ResourceRejected if deposit => Self::InboxRejected,
+            DeliveryFailure::ResourceRejected => Self::ResourceFailed,
+            DeliveryFailure::ResourceFailed | DeliveryFailure::QueueFull => Self::LinkInterrupted,
+            DeliveryFailure::PackFailed => Self::PreparationFailed,
         }
     }
 
     /// Classifies a link that could not be started.
-    pub const fn of_link_start(error: LinkDeliveryStartError) -> Self {
+    pub const fn of_link_start(error: DeliveryStartError) -> Self {
         match error {
-            LinkDeliveryStartError::TransportFull | LinkDeliveryStartError::TransportClosed => {
-                Self::LinkInterrupted
-            }
-            LinkDeliveryStartError::InvalidTiming => Self::TransportFailed,
-            LinkDeliveryStartError::StampFailure => Self::PreparationFailed,
+            DeliveryStartError::NoRuntime => Self::TransportFailed,
+            DeliveryStartError::PackFailed => Self::PreparationFailed,
         }
     }
 }
@@ -3491,44 +3462,24 @@ mod tests {
     fn link_failures_name_their_cause() {
         use DeliveryFailureReason::*;
         let cases = [
-            ("link establishment timeout", false, LinkNotEstablished),
-            ("link closed", false, LinkClosed),
-            ("link is not active", false, LinkClosed),
             (
-                "Link endpoint terminated: InterfaceOffline",
+                DeliveryFailure::LinkNotEstablished,
                 false,
-                NoInterface,
+                LinkNotEstablished,
             ),
-            (
-                "Link endpoint send rejected: Terminated(InterfaceRemoved)",
-                false,
-                NoInterface,
-            ),
-            ("Link endpoint terminated: Unbound", false, LinkClosed),
-            ("resource rejected", true, InboxRejected),
-            ("resource rejected", false, ResourceFailed),
-            ("delivery failed", true, ResourceFailed),
-            ("delivery timeout", false, ProofTimedOut),
-            ("direct fallback timeout", false, TransportFailed),
-            ("resource transfer build failed", false, PreparationFailed),
-            (
-                "transport channel is full or closed",
-                false,
-                LinkInterrupted,
-            ),
-            ("resource proof timed out", true, LinkInterrupted),
-            (
-                "Link endpoint terminated: untrusted invented reason",
-                false,
-                TransportFailed,
-            ),
-            ("something new", false, TransportFailed),
+            (DeliveryFailure::LinkClosed, false, LinkClosed),
+            (DeliveryFailure::ProofTimedOut, false, ProofTimedOut),
+            (DeliveryFailure::ResourceRejected, true, InboxRejected),
+            (DeliveryFailure::ResourceRejected, false, ResourceFailed),
+            (DeliveryFailure::ResourceFailed, true, LinkInterrupted),
+            (DeliveryFailure::QueueFull, false, LinkInterrupted),
+            (DeliveryFailure::PackFailed, false, PreparationFailed),
         ];
-        for (reason, deposit, expected) in cases {
+        for (failure, deposit, expected) in cases {
             assert_eq!(
-                DeliveryFailureReason::of_link_failure(reason, deposit).code(),
+                DeliveryFailureReason::of_link_failure(failure, deposit).code(),
                 expected.code(),
-                "{reason}"
+                "{failure:?}"
             );
         }
     }
@@ -3571,95 +3522,15 @@ mod tests {
     }
 
     #[test]
-    fn a_link_failure_waits_exactly_when_rslxmf_would_retry_it() {
-        // Every string rsLXMF's retry list and its tests name, and the ones only named here.
-        let reasons = [
-            "Link endpoint terminated: Unbound",
-            "Link endpoint terminated: InterfaceRemoved",
-            "Link endpoint terminated: InterfaceClosed",
-            "Link endpoint terminated: InterfaceOffline",
-            "Link endpoint terminated: InterfaceNotOutbound",
-            "Link endpoint terminated: TransportShutdown",
-            "Link endpoint terminated: untrusted invented reason",
-            "Link endpoint send rejected: Terminated(Unbound)",
-            "Link endpoint send rejected: Terminated(InterfaceRemoved)",
-            "Link endpoint send rejected: Terminated(InterfaceClosed)",
-            "Link endpoint send rejected: Terminated(InterfaceOffline)",
-            "Link endpoint send rejected: Terminated(InterfaceNotOutbound)",
-            "Link endpoint send rejected: Terminated(TransportShutdown)",
-            "Link endpoint send rejected: Terminated(invented)",
-            "Link endpoint send rejected: NotBound",
-            "Link endpoint send rejected: DroppedBackpressure",
-            "Link endpoint send rejected: InvalidPacket",
-            "Link endpoint send rejected: RoleMismatch",
-            "Link endpoint admission timeout",
-            "Link endpoint binding failed",
-            "Link endpoint send result channel closed",
-            "link establishment timeout",
-            "link closed",
-            "link not found",
-            "link is not active",
-            "link session keys are unavailable",
-            "link packet encryption failed",
-            "transport full",
-            "transport closed",
-            "transport channel closed",
-            "transport staging queue full",
-            "transport channel is full or closed",
-            "backchannel send command timeout",
-            "backchannel send command closed",
-            "backchannel delivery timeout",
-            "delivery timeout",
-            "delivery failed",
-            "direct fallback timeout",
-            "resource advertisement timed out",
-            "resource part requests timed out",
-            "resource proof timed out",
-            "resource transfer timed out",
-            "resource cancelled",
-            "resource rejected",
-            "resource transfer cancelled",
-            "resource transfer build failed",
-            "resource transfer could not be started",
-            "cancelled by user",
-            "invalid link establishment timing",
-            "link request stamp generation failed",
-            "something new",
-        ];
-        let mut retryable = 0;
-        for reason in reasons {
-            let retry = is_retryable_link_delivery_failure(reason);
-            retryable += usize::from(retry);
-            for deposit in [false, true] {
-                assert_eq!(
-                    DeliveryFailureReason::of_link_failure(reason, deposit).can_wait(),
-                    retry,
-                    "{reason}"
-                );
-            }
-        }
-        assert!(
-            retryable > 0 && retryable < reasons.len(),
-            "both classes are exercised"
-        );
-    }
-
-    #[test]
     fn a_link_that_cannot_start_names_its_cause() {
         use DeliveryFailureReason::*;
         for (error, expected) in [
-            (LinkDeliveryStartError::TransportFull, LinkInterrupted),
-            (LinkDeliveryStartError::TransportClosed, LinkInterrupted),
-            (LinkDeliveryStartError::InvalidTiming, TransportFailed),
-            (LinkDeliveryStartError::StampFailure, PreparationFailed),
+            (DeliveryStartError::NoRuntime, TransportFailed),
+            (DeliveryStartError::PackFailed, PreparationFailed),
         ] {
             let reason = DeliveryFailureReason::of_link_start(error);
             assert_eq!(reason.code(), expected.code(), "{error}");
-            assert_eq!(
-                reason.can_wait(),
-                is_retryable_link_delivery_failure(&error.to_string()),
-                "{error}"
-            );
+            assert!(!reason.can_wait(), "{error}");
         }
     }
 

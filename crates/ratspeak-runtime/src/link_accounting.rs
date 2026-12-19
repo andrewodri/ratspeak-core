@@ -26,34 +26,6 @@ pub(crate) fn forward(
     mut release_link: impl FnMut([u8; 16]),
 ) {
     let event = match event {
-        LinkManagerAccountingEvent::OutboundPacketWait {
-            receipt,
-            started_at,
-            timeout,
-            awaiting_admission,
-            cancellation,
-        } => BackchannelLinkEvent::PacketWait {
-            link_id: receipt.link_id,
-            packet_hash: receipt.packet_hash,
-            started_at,
-            timeout,
-            awaiting_admission,
-            cancellation,
-        },
-        LinkManagerAccountingEvent::OutboundResourceWait {
-            link_id,
-            resource_id,
-            started_at,
-            timeout,
-        } => BackchannelLinkEvent::ResourceWait {
-            link_id,
-            resource_hash: resource_id,
-            started_at,
-            timeout,
-        },
-        LinkManagerAccountingEvent::LinkPacketProof(proof) => {
-            BackchannelLinkEvent::PacketProof(proof)
-        }
         LinkManagerAccountingEvent::ResourceCompletion(completion) => {
             if let Some(lease) = take_resource(completion.link_id, completion.resource_hash) {
                 // No cloning, awaiting, or early budget release. A closed
@@ -77,16 +49,6 @@ pub(crate) fn forward(
             drop(take_resource(link_id, resource_id));
             return;
         }
-        LinkManagerAccountingEvent::ResourceEvent(LinkResourceEvent::Concluded {
-            link_id,
-            resource_id,
-            direction: LinkResourceDirection::Outbound,
-            conclusion,
-        }) => BackchannelLinkEvent::ResourceConclusion {
-            link_id,
-            resource_hash: resource_id,
-            conclusion,
-        },
         LinkManagerAccountingEvent::LinkClosed { link_id } => {
             release_link(link_id);
             BackchannelLinkEvent::LinkClosed { link_id }
@@ -100,9 +62,9 @@ pub(crate) fn forward(
 mod tests {
     use super::*;
     use crate::state::{AppState, AttachmentTransferAdmissionError};
-    use rns_runtime::link_manager::{LinkPacketProof, LinkPacketSendReceipt, ResourceCompletion};
+    use rns_runtime::link_manager::ResourceCompletion;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+
     use tokio::sync::mpsc;
 
     fn make_state() -> (tempfile::TempDir, Arc<AppState>) {
@@ -148,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_inbound_consumer_does_not_block_original_waits_or_terminal_order() {
+    fn stalled_inbound_consumer_does_not_block_link_closure() {
         let (_root, state) = make_state();
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
         let (backchannel_tx, mut backchannel_rx) = mpsc::unbounded_channel();
@@ -168,63 +130,12 @@ mod tests {
                 &backchannel_tx,
             );
         }
-        // A distinct forward timestamp still proves exact clock forwarding,
-        // without relying on a minimum host uptime or elapsed wall time.
-        let started_at = Instant::now() + Duration::from_secs(240);
-        let timeout = Duration::from_secs(600);
-        let events = [
-            LinkManagerAccountingEvent::OutboundPacketWait {
-                receipt: LinkPacketSendReceipt {
-                    link_id: [1; 16],
-                    packet_hash: [2; 32],
-                },
-                started_at,
-                timeout,
-                awaiting_admission: false,
-                cancellation: None,
-            },
-            LinkManagerAccountingEvent::OutboundResourceWait {
-                link_id: [1; 16],
-                resource_id: [3; 32],
-                started_at,
-                timeout,
-            },
-            LinkManagerAccountingEvent::LinkPacketProof(LinkPacketProof {
-                link_id: [1; 16],
-                packet_hash: [2; 32],
-            }),
-            LinkManagerAccountingEvent::ResourceEvent(LinkResourceEvent::Concluded {
-                link_id: [1; 16],
-                resource_id: [3; 32],
-                direction: LinkResourceDirection::Outbound,
-                conclusion: LinkResourceConclusion::Complete,
-            }),
+        forward_owned(
+            &state,
             LinkManagerAccountingEvent::LinkClosed { link_id: [1; 16] },
-        ];
-        for event in events {
-            forward_owned(&state, event, &inbound_tx, &backchannel_tx);
-        }
-        assert!(
-            matches!(backchannel_rx.try_recv().unwrap(), BackchannelLinkEvent::PacketWait {
-            started_at: observed, timeout: duration, awaiting_admission: false, ..
-        } if observed == started_at && duration == timeout)
+            &inbound_tx,
+            &backchannel_tx,
         );
-        assert!(
-            matches!(backchannel_rx.try_recv().unwrap(), BackchannelLinkEvent::ResourceWait {
-            started_at: observed, timeout: duration, ..
-        } if observed == started_at && duration == timeout)
-        );
-        assert!(matches!(
-            backchannel_rx.try_recv().unwrap(),
-            BackchannelLinkEvent::PacketProof(_)
-        ));
-        assert!(matches!(
-            backchannel_rx.try_recv().unwrap(),
-            BackchannelLinkEvent::ResourceConclusion {
-                conclusion: LinkResourceConclusion::Complete,
-                ..
-            }
-        ));
         assert!(matches!(
             backchannel_rx.try_recv().unwrap(),
             BackchannelLinkEvent::LinkClosed { .. }

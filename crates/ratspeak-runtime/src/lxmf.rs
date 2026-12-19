@@ -16,15 +16,14 @@ use lxmf_core::constants::{
     PROPAGATION_LINK_COST, STRUCT_OVERHEAD, TIMESTAMP_SIZE,
 };
 
+use lxmf_core::delivery_links::{
+    DeliveryFailure, DeliveryLinks, DeliveryResult, DeliveryStartKind, DeliveryState,
+    InboundResourceOffer, LxmfDeliveryEvent, LxmfDeliveryEventKind, LxmfDeliveryEventMethod,
+};
 use lxmf_core::delivery_ratchet::{
     DeliveryAnnounceKind, DeliveryRatchetError, DeliveryRatchetState,
 };
 use lxmf_core::handlers::CompressionSupport;
-use lxmf_core::link_delivery::{
-    BackchannelSendCommand, BackchannelSendError, BackchannelSendReceipt, DeliveryResult,
-    DeliveryState, DirectLinkStartKind, LxmfDeliveryEvent, LxmfDeliveryEventKind,
-    LxmfDeliveryEventMethod, is_retryable_link_delivery_failure,
-};
 use lxmf_core::message::{LxMessageDraft, MessageError, MessageMetadata, SignedLxMessage};
 use lxmf_core::message_api::{DeliveryMethod, DeliveryRepresentation, LxMessage};
 use lxmf_core::propagation_send::{
@@ -84,8 +83,6 @@ pub const COMPACT_AUDIO_FILE_NAME: &str = "Voice message.c2raw";
 const AUTO_PROPAGATION_CHECK_INTERVAL_SECS: f64 = 5.0 * 60.0;
 /// The soonest a returning network or app checks the inbox again.
 const NUDGED_PROPAGATION_CHECK_SECS: f64 = 60.0;
-const BACKCHANNEL_COMMAND_BUFFER: usize = 64;
-mod link_stamps;
 
 mod packet_delivery;
 mod preparation;
@@ -117,8 +114,7 @@ fn bounded_stamp_control(
     }
 }
 
-type DirectInboundResourceAcceptHandler =
-    Arc<dyn Fn([u8; 16], &rns_protocol::resource_adv::ResourceAdvertisement) -> bool + Send + Sync>;
+type DirectInboundResourceAcceptHandler = Arc<dyn Fn(&InboundResourceOffer) -> bool + Send + Sync>;
 type DirectInboundResourceConcludedHandler = Arc<dyn Fn([u8; 16], [u8; 32]) + Send + Sync>;
 type DirectInboundResourceCompletionHandler =
     Arc<dyn Fn([u8; 16], [u8; 32], Vec<u8>) + Send + Sync>;
@@ -797,18 +793,18 @@ pub fn decode_ratspeak_chat_extension(msg: &LxMessage) -> Option<RatspeakChatExt
     decode_ratspeak_chat_extension_checked(msg).ok().flatten()
 }
 
-fn direct_link_start_step(kind: DirectLinkStartKind) -> &'static str {
+fn direct_link_start_step(kind: DeliveryStartKind) -> &'static str {
     match kind {
-        DirectLinkStartKind::NewDirect => "link_establishing",
-        DirectLinkStartKind::ReusedActiveDirect => "reusing_direct_link",
-        DirectLinkStartKind::QueuedOnDirect => "sending_via_link",
+        DeliveryStartKind::NewLink => "link_establishing",
+        DeliveryStartKind::ReusedLink => "reusing_direct_link",
+        DeliveryStartKind::Backchannel => "reusing_backchannel",
+        DeliveryStartKind::QueuedOnLink | DeliveryStartKind::InFlight => "sending_via_link",
     }
 }
 
 struct DirectLinkDeliveryStartInput {
     message: LxMessage,
     dest_hash: [u8; 16],
-    hops: u8,
     now: f64,
     msg_hash: Option<[u8; 32]>,
     is_ephemeral: bool,
@@ -1177,93 +1173,6 @@ impl DeliveryProfile {
     }
 }
 
-async fn forward_backchannel_receipt(
-    mut runtime_rx: oneshot::Receiver<
-        Result<
-            rns_runtime::link_manager::LinkPayloadSendReceipt,
-            rns_runtime::link_manager::LinkSendError,
-        >,
-    >,
-    mut owner_tx: oneshot::Sender<Result<BackchannelSendReceipt, BackchannelSendError>>,
-    abandon_tx: mpsc::Sender<BackchannelSendReceipt>,
-) {
-    let result = tokio::select! {
-        biased;
-        result = &mut runtime_rx => Some(result),
-        _ = owner_tx.closed() => None,
-        _ = tokio::time::sleep(Duration::from_secs(10)) => None,
-    };
-    let Some(result) = result else {
-        // close is a publication barrier: a prior successful send remains
-        // readable; every later runtime send fails and performs exact cleanup.
-        runtime_rx.close();
-        if let Ok(Ok(receipt)) = runtime_rx.try_recv() {
-            let _ = abandon_tx
-                .send(backchannel_receipt_from_runtime(receipt))
-                .await;
-        }
-        let _ = owner_tx.send(Err(BackchannelSendError::TransportUnavailable));
-        return;
-    };
-    let result = match result {
-        Ok(Ok(receipt)) => Ok(backchannel_receipt_from_runtime(receipt)),
-        Ok(Err(error)) => Err(backchannel_error_from_runtime(error)),
-        Err(_) => Err(BackchannelSendError::TransportUnavailable),
-    };
-    if let Err(Ok(receipt)) = owner_tx.send(result) {
-        let _ = abandon_tx.send(receipt).await;
-    }
-}
-
-fn backchannel_receipt_from_runtime(
-    receipt: rns_runtime::link_manager::LinkPayloadSendReceipt,
-) -> BackchannelSendReceipt {
-    match receipt {
-        rns_runtime::link_manager::LinkPayloadSendReceipt::Packet(receipt) => {
-            BackchannelSendReceipt::Packet {
-                link_id: receipt.link_id,
-                packet_hash: receipt.packet_hash,
-            }
-        }
-        rns_runtime::link_manager::LinkPayloadSendReceipt::Resource(receipt) => {
-            BackchannelSendReceipt::Resource {
-                link_id: receipt.link_id,
-                resource_hash: receipt.resource_hash,
-            }
-        }
-    }
-}
-
-fn backchannel_error_from_runtime(
-    err: rns_runtime::link_manager::LinkSendError,
-) -> BackchannelSendError {
-    match err {
-        rns_runtime::link_manager::LinkSendError::LinkNotFound => {
-            BackchannelSendError::LinkNotFound
-        }
-        rns_runtime::link_manager::LinkSendError::LinkNotActive => {
-            BackchannelSendError::LinkNotActive
-        }
-        rns_runtime::link_manager::LinkSendError::NoSessionKeys => {
-            BackchannelSendError::NoSessionKeys
-        }
-        rns_runtime::link_manager::LinkSendError::IdentityUnavailable
-        | rns_runtime::link_manager::LinkSendError::IdentificationUnavailable => {
-            // These commands are not expected for an already-identified LXMF
-            // backchannel. If the runtime reports either anyway, retire the
-            // cached Link and let core retry normal Direct discovery instead
-            // of terminally losing the message.
-            BackchannelSendError::LinkNotActive
-        }
-        rns_runtime::link_manager::LinkSendError::TransportUnavailable => {
-            BackchannelSendError::TransportUnavailable
-        }
-        rns_runtime::link_manager::LinkSendError::ResourceStartFailed => {
-            BackchannelSendError::ResourceStartFailed
-        }
-    }
-}
-
 pub struct MessageSendRequest<'a> {
     pub dest_hash_hex: &'a str,
     pub content: &'a str,
@@ -1343,36 +1252,11 @@ struct PendingOpportunisticDelivery {
     packet_hash: [u8; 32],
 }
 
-/// Ordered terminal notifications emitted by the responder-side Reticulum
-/// LinkManager. Production derives this compact stream from the manager's
-/// lossless accounting channel so proof, Resource conclusion and Link closure
-/// retain actor order without cloning completed Resource payloads.
+/// Closures of the responder-side LinkManager's Links, from its lossless
+/// accounting channel.
 #[derive(Debug, Clone)]
 pub(crate) enum BackchannelLinkEvent {
-    PacketWait {
-        link_id: [u8; 16],
-        packet_hash: [u8; 32],
-        started_at: Instant,
-        timeout: Duration,
-        awaiting_admission: bool,
-        cancellation:
-            Option<rns_transport::link_endpoint_dispatch::LinkEndpointDispatchCancellation>,
-    },
-    ResourceWait {
-        link_id: [u8; 16],
-        resource_hash: [u8; 32],
-        started_at: Instant,
-        timeout: Duration,
-    },
-    PacketProof(rns_runtime::link_manager::LinkPacketProof),
-    ResourceConclusion {
-        link_id: [u8; 16],
-        resource_hash: [u8; 32],
-        conclusion: rns_runtime::link_manager::LinkResourceConclusion,
-    },
-    LinkClosed {
-        link_id: [u8; 16],
-    },
+    LinkClosed { link_id: [u8; 16] },
 }
 
 /// Captured briefly under manager ownership; decrypt in the bounded blocking
@@ -1504,28 +1388,20 @@ pub struct LxmfManager {
     route_snapshot_started: Instant,
     path_recovery_refresh_needed: bool,
     delivery_timing: timing::DeliveryTimingCache,
-    /// Python `Reticulum.link_mtu_discovery()` of the instance links go through.
-    link_mtu_discovery: bool,
     /// Held so identity-switch can re-register with the transport actor.
     pub delivery_tx:
         Option<tokio::sync::mpsc::Sender<rns_transport::link_messages::DestinationEvent>>,
-    pub link_delivery: Option<lxmf_core::link_delivery::LinkDeliveryManager>,
-    endpoint_dispatch: Option<rns_transport::link_endpoint_dispatch::LinkEndpointDispatchHandle>,
+    pub delivery_links: Option<DeliveryLinks>,
+    /// `outbound_propagation_link`, shared by Inbox downloads and deposits.
+    propagation_link: lxmf_core::propagation_link::PropagationLinkSlot,
     lxmf_link_command_tx: Option<mpsc::Sender<rns_runtime::link_manager::LinkManagerCommand>>,
     lxmf_direct_link_packet_tx: Option<mpsc::UnboundedSender<(Vec<u8>, [u8; 16])>>,
     direct_inbound_resource_accept_handler: Option<DirectInboundResourceAcceptHandler>,
     direct_inbound_resource_concluded_handler: Option<DirectInboundResourceConcludedHandler>,
     direct_inbound_resource_completion_handler: Option<DirectInboundResourceCompletionHandler>,
     pending_direct_link_identifications: HashMap<[u8; 16], PendingDirectLinkIdentification>,
-    lxmf_backchannel_command_rx: Option<mpsc::Receiver<BackchannelSendCommand>>,
-    backchannel_abandon_tx: mpsc::Sender<BackchannelSendReceipt>,
-    backchannel_abandon_rx: mpsc::Receiver<BackchannelSendReceipt>,
-    pending_backchannel_abandon: Option<BackchannelSendReceipt>,
-    backchannel_bridge_slots: Arc<tokio::sync::Semaphore>,
     lxmf_link_identified_rx: Option<mpsc::Receiver<([u8; 16], [u8; 16])>>,
     lxmf_backchannel_event_rx: Option<mpsc::UnboundedReceiver<BackchannelLinkEvent>>,
-    pending_backchannel_resource_cancellations:
-        std::collections::VecDeque<lxmf_core::link_delivery::BackchannelResourceCancelRequest>,
     opportunistic_proof_tx:
         Option<mpsc::UnboundedSender<rns_transport::link_messages::DestinationEvent>>,
     opportunistic_in_flight: HashMap<[u8; 32], PendingOpportunisticDelivery>,
@@ -1543,7 +1419,7 @@ pub struct LxmfManager {
     pending_propagation_envelopes: HashMap<[u8; 32], PendingPropagationEnvelope>,
     propagation_preparation_tasks: Vec<tokio::task::JoinHandle<()>>,
     last_router_cull: f64,
-    /// Outbound message hashes routed via propagation. `LinkDeliveryManager`
+    /// Outbound message hashes routed via propagation. `DeliveryLinks`
     /// reports `Complete` for both propagation deposits and large-message
     /// direct sends; this map lets `tick()` map completion to the right state
     /// (`propagated` for deposit, `delivered` for direct) and attribute relay
@@ -1586,7 +1462,6 @@ pub struct LxmfManager {
     ready_propagation: HashMap<[u8; 32], Vec<u8>>,
     /// Medium view used by the last outbound pass.
     outbound_medium: MediumSnapshot,
-    link_keys: link_stamps::LinkKeySearches,
 }
 
 /// An outbox send waiting to be queued again.
@@ -2795,7 +2670,6 @@ impl LxmfManager {
             .iter()
             .map(|(node, p)| (*node, p.transfer_limit_kb as u64))
             .collect();
-        let (backchannel_abandon_tx, backchannel_abandon_rx) = mpsc::channel(256);
         Ok(Self {
             identity,
             is_hardware,
@@ -2834,24 +2708,17 @@ impl LxmfManager {
             route_snapshot_started: Instant::now(),
             path_recovery_refresh_needed: false,
             delivery_timing: timing::DeliveryTimingCache::default(),
-            link_mtu_discovery: rns_runtime::link_stamp::link_mtu_discovery(),
             delivery_tx: None,
-            link_delivery: None,
-            endpoint_dispatch: None,
+            delivery_links: None,
+            propagation_link: Default::default(),
             lxmf_link_command_tx: None,
             lxmf_direct_link_packet_tx: None,
             direct_inbound_resource_accept_handler: None,
             direct_inbound_resource_concluded_handler: None,
             direct_inbound_resource_completion_handler: None,
             pending_direct_link_identifications: HashMap::new(),
-            lxmf_backchannel_command_rx: None,
-            backchannel_abandon_tx,
-            backchannel_abandon_rx,
-            pending_backchannel_abandon: None,
-            backchannel_bridge_slots: Arc::new(tokio::sync::Semaphore::new(256)),
             lxmf_link_identified_rx: None,
             lxmf_backchannel_event_rx: None,
-            pending_backchannel_resource_cancellations: std::collections::VecDeque::new(),
             opportunistic_proof_tx: None,
             opportunistic_in_flight: HashMap::new(),
             opportunistic_proofs: HashMap::new(),
@@ -2894,7 +2761,6 @@ impl LxmfManager {
             active_stamp_search: None,
             ready_propagation: HashMap::new(),
             outbound_medium: MediumSnapshot::default(),
-            link_keys: link_stamps::LinkKeySearches::default(),
         })
     }
 
@@ -2937,33 +2803,18 @@ impl LxmfManager {
         self.lxmf_direct_link_packet_tx = Some(direct_link_packet_tx);
         self.lxmf_link_identified_rx = Some(identified_rx);
         self.lxmf_backchannel_event_rx = Some(backchannel_event_rx);
-        self.lxmf_backchannel_command_rx = None;
-        self.ensure_link_delivery_backchannel_sender();
         self.ensure_link_delivery_inbound_sender();
         self.ensure_link_delivery_resource_handlers();
     }
 
     pub(crate) fn set_direct_inbound_resource_handlers<A, C>(&mut self, accept: A, concluded: C)
     where
-        A: Fn([u8; 16], &rns_protocol::resource_adv::ResourceAdvertisement) -> bool
-            + Send
-            + Sync
-            + 'static,
+        A: Fn(&InboundResourceOffer) -> bool + Send + Sync + 'static,
         C: Fn([u8; 16], [u8; 32]) + Send + Sync + 'static,
     {
         self.direct_inbound_resource_accept_handler = Some(Arc::new(accept));
         self.direct_inbound_resource_concluded_handler = Some(Arc::new(concluded));
         self.ensure_link_delivery_resource_handlers();
-    }
-
-    pub(crate) fn set_link_endpoint_dispatch_handle(
-        &mut self,
-        handle: rns_transport::link_endpoint_dispatch::LinkEndpointDispatchHandle,
-    ) {
-        if let Some(delivery) = &mut self.link_delivery {
-            delivery.set_link_endpoint_dispatch_handle(handle.clone());
-        }
-        self.endpoint_dispatch = Some(handle);
     }
 
     pub(crate) fn set_direct_inbound_resource_completion_handler<F>(&mut self, handler: F)
@@ -4600,6 +4451,10 @@ impl LxmfManager {
                 tx.clone(),
                 self.identity.clone(),
             );
+            client.set_link_slot(self.propagation_link.clone());
+            if let Some(owner) = self.delivery_timing_owner() {
+                client.set_runtime(owner);
+            }
             client.set_propagation_node(dest);
             client.set_delivery_limit(self.delivery_limit_kb);
             if let Some(state) = self.download_state.as_ref().filter(|s| s.node == dest) {
@@ -4835,8 +4690,8 @@ impl LxmfManager {
 
     pub fn set_delivery_limit_kb(&mut self, limit_kb: usize) {
         self.delivery_limit_kb = limit_kb as f64;
-        if let Some(ref mut link_delivery) = self.link_delivery {
-            link_delivery.set_inbound_resource_limit_bytes(
+        if let Some(ref mut links) = self.delivery_links {
+            links.set_inbound_resource_limit_bytes(
                 limit_kb.saturating_mul(1_000).min(MAX_LXMF_RESOURCE_BYTES),
             );
         }
@@ -5599,10 +5454,6 @@ impl LxmfManager {
         self.route_hops.insert(dest_hash, hops.max(1));
     }
 
-    fn delivery_link_hops(&self, dest_hash: [u8; 16]) -> u8 {
-        self.route_hops.get(&dest_hash).copied().unwrap_or(1).max(1)
-    }
-
     fn direct_route_entry(&self, dest_hash: [u8; 16], now: f64) -> Option<&PathTableRpcEntry> {
         self.route_entries
             .get(&dest_hash)
@@ -5614,27 +5465,14 @@ impl LxmfManager {
     }
 
     fn direct_reusable_link_state(&self, dest_hash: [u8; 16]) -> DirectReusableLinkState {
-        let Some(snapshot) = self
-            .link_delivery
+        match self
+            .delivery_links
             .as_ref()
-            .and_then(|ld| ld.direct_link_snapshot(dest_hash))
-        else {
-            return DirectReusableLinkState::None;
-        };
-
-        if snapshot.idle_expired
-            || snapshot.link_state == rns_link::link::LinkState::Closed
-            || snapshot.delivery_state == DeliveryState::Failed
+            .and_then(|links| links.direct_link_snapshot(&dest_hash))
         {
-            return DirectReusableLinkState::Closed { activated: false };
-        }
-
-        if snapshot.link_state == rns_link::link::LinkState::Active
-            && snapshot.delivery_state == DeliveryState::Idle
-        {
-            DirectReusableLinkState::Active
-        } else {
-            DirectReusableLinkState::Pending
+            Some(snapshot) if snapshot.link_active() => DirectReusableLinkState::Active,
+            Some(_) => DirectReusableLinkState::Pending,
+            None => DirectReusableLinkState::None,
         }
     }
 
@@ -5670,37 +5508,15 @@ impl LxmfManager {
             return pending_identification;
         }
 
-        let Some(snapshot) = self
-            .link_delivery
+        // Python sends on a backchannel whatever it already carries.
+        if self
+            .delivery_links
             .as_ref()
-            .and_then(|ld| ld.backchannel_link_snapshot(dest_hash))
-        else {
-            return DirectReusableLinkState::None;
-        };
-
-        if snapshot.queued_deliveries > 0 || snapshot.in_flight_deliveries > 0 {
-            return DirectReusableLinkState::Pending;
-        }
-
-        if self.lxmf_link_command_tx.is_some() {
+            .is_some_and(|links| links.backchannel_link_snapshot(&dest_hash).is_some())
+        {
             DirectReusableLinkState::Active
         } else {
             DirectReusableLinkState::None
-        }
-    }
-
-    fn ensure_link_delivery_backchannel_sender(&mut self) {
-        if self.lxmf_link_command_tx.is_none()
-            || self.lxmf_backchannel_command_rx.is_some()
-            || self.link_delivery.is_none()
-        {
-            return;
-        }
-
-        let (tx, rx) = mpsc::channel(BACKCHANNEL_COMMAND_BUFFER);
-        if let Some(ref mut ld) = self.link_delivery {
-            ld.set_cancellation_aware_backchannel_sender(tx);
-            self.lxmf_backchannel_command_rx = Some(rx);
         }
     }
 
@@ -5708,67 +5524,46 @@ impl LxmfManager {
         let Some(tx) = self.lxmf_direct_link_packet_tx.clone() else {
             return;
         };
-        if let Some(ref mut ld) = self.link_delivery {
-            ld.set_inbound_packet_sender(tx);
+        if let Some(ref mut links) = self.delivery_links {
+            links.set_inbound_packet_sender(tx);
         }
     }
 
     fn ensure_link_delivery_resource_handlers(&mut self) {
-        let Some(link_delivery) = self.link_delivery.as_mut() else {
+        let Some(links) = self.delivery_links.as_mut() else {
             return;
         };
         if let Some(handler) = self.direct_inbound_resource_accept_handler.clone() {
-            link_delivery.set_inbound_resource_accept_handler(move |link_id, advertisement| {
-                handler(link_id, advertisement)
-            });
+            links.set_inbound_resource_accept_handler(move |offer| handler(offer));
         }
         if let Some(handler) = self.direct_inbound_resource_concluded_handler.clone() {
-            link_delivery.set_inbound_resource_concluded_handler(move |link_id, resource_id| {
+            links.set_inbound_resource_concluded_handler(move |link_id, resource_id| {
                 handler(link_id, resource_id);
             });
         }
         if let Some(handler) = self.direct_inbound_resource_completion_handler.clone() {
-            link_delivery.set_inbound_resource_completion_handler(
-                move |link_id, resource_id, data| {
-                    handler(link_id, resource_id, data);
-                },
-            );
+            links.set_inbound_resource_completion_handler(move |link_id, resource_id, data| {
+                handler(link_id, resource_id, data);
+            });
         }
     }
 
     fn ensure_link_delivery_manager(&mut self) -> bool {
-        if self.link_delivery.is_some() {
-            if let Some(ref mut link_delivery) = self.link_delivery {
-                link_delivery.set_inbound_resource_limit_bytes(
-                    ((self.delivery_limit_kb * 1_000.0) as usize).min(MAX_LXMF_RESOURCE_BYTES),
-                );
+        if self.delivery_links.is_none() {
+            let Some(ref tx) = self.router.transport_tx else {
+                return false;
+            };
+            let mut links = DeliveryLinks::new(tx.clone(), self.identity.clone());
+            links.set_propagation_link_slot(self.propagation_link.clone());
+            if let Some(owner) = self.delivery_timing_owner() {
+                links.set_runtime(owner);
             }
-            self.ensure_link_delivery_backchannel_sender();
-            self.ensure_link_delivery_inbound_sender();
-            self.ensure_link_delivery_resource_handlers();
-            return true;
+            self.delivery_links = Some(links);
         }
-
-        let Some(ref tx) = self.router.transport_tx else {
-            return false;
-        };
-
-        self.link_delivery = Some(lxmf_core::link_delivery::LinkDeliveryManager::new(
-            tx.clone(),
-            Some(self.identity.get_public_key()),
-            self.identity.get_signing_key(),
-        ));
-        let stamper = self.link_owner_stamper();
-        if let Some(ref mut link_delivery) = self.link_delivery {
-            link_delivery.set_link_request_stamper(stamper);
-            if let Some(handle) = &self.endpoint_dispatch {
-                link_delivery.set_link_endpoint_dispatch_handle(handle.clone());
-            }
-            link_delivery.set_inbound_resource_limit_bytes(
-                ((self.delivery_limit_kb * 1_000.0) as usize).min(MAX_LXMF_RESOURCE_BYTES),
-            );
+        let limit = ((self.delivery_limit_kb * 1_000.0) as usize).min(MAX_LXMF_RESOURCE_BYTES);
+        if let Some(ref mut links) = self.delivery_links {
+            links.set_inbound_resource_limit_bytes(limit);
         }
-        self.ensure_link_delivery_backchannel_sender();
         self.ensure_link_delivery_inbound_sender();
         self.ensure_link_delivery_resource_handlers();
         true
@@ -5967,7 +5762,6 @@ impl LxmfManager {
         let DirectLinkDeliveryStartInput {
             message,
             dest_hash,
-            hops,
             now,
             msg_hash,
             is_ephemeral,
@@ -5981,84 +5775,53 @@ impl LxmfManager {
             );
             return;
         }
-
-        if self.opens_direct_link(dest_hash) && !self.prepare_delivery_link_keys(dest_hash) {
-            if let Some(message_id) = msg_hash {
-                self.link_keys.defer(
-                    dest_hash,
-                    link_stamps::DeferredStart::Direct { message_id, hops },
-                );
-                if !is_ephemeral {
-                    results.push((hex::encode(message_id), "link_establishing"));
-                }
-            }
-            return;
-        }
         self.log_direct_route_state(dest_hash, now);
-        let timing = self.link_timing(dest_hash);
-        let hardware_mtu = self.next_hop_hardware_mtu(dest_hash);
-        if let Some(ref mut ld) = self.link_delivery {
-            let attempts = message.delivery_attempts;
-            ld.provide_next_hop_hardware_mtu(dest_hash, hardware_mtu);
-            match ld.start_delivery_with_report_and_timing(message, dest_hash, hops, timing) {
-                Ok(report) => {
-                    let step = direct_link_start_step(report.kind);
-                    tracing::info!(
-                        link_id = %crate::short_id(&hex::encode(report.link_id)),
-                        dest = %crate::short_id(&dest_hex),
-                        kind = ?report.kind,
-                        link_state = ?report.link_state,
-                        delivery_state = ?report.delivery_state,
-                        queued = report.queued_deliveries,
-                        in_flight = report.in_flight_deliveries,
-                        "outbound LXMF: Direct Link delivery accepted"
-                    );
-                    if let Some(hash) = msg_hash.filter(|_| !is_ephemeral) {
-                        results.push((hex::encode(hash), step));
-                    }
-                }
-                Err(err) => {
-                    let error = err.error;
-                    let reason = error.to_string();
-                    let failed_message = *err.message;
-                    tracing::warn!(
-                        dest = %crate::short_id(&dest_hex),
-                        attempts,
-                        retryable = is_retryable_link_delivery_failure(&reason),
-                        reason = "link_start_failed",
-                        "outbound LXMF: failed to start Direct link delivery"
-                    );
-                    let requeued = self.retry_direct_after_link_failure(
-                        &failed_message,
-                        dest_hash,
-                        &reason,
-                        None,
-                        false,
-                    );
-                    if requeued {
-                        if let Some(hash) = msg_hash.filter(|_| !is_ephemeral) {
-                            results.push((hex::encode(hash), "routing"));
-                        }
-                    } else if !self.try_auto_propagation_fallback(
-                        failed_message,
-                        dest_hash,
-                        &reason,
-                        results,
-                    ) {
-                        self.push_failed_outbound_state(
-                            msg_hash,
-                            DeliveryFailureReason::of_link_start(error),
-                            results,
-                        );
-                    }
+        let Some(links) = self.delivery_links.as_mut() else {
+            return;
+        };
+        let attempts = message.delivery_attempts;
+        match links.start_direct(message) {
+            Ok(report) => {
+                tracing::info!(
+                    link_id = ?report.link_id.map(hex::encode),
+                    dest = %crate::short_id(&dest_hex),
+                    kind = ?report.kind,
+                    link_state = ?report.link_state,
+                    queued = report.queued_deliveries,
+                    in_flight = report.in_flight_deliveries,
+                    "outbound LXMF: Direct Link delivery accepted"
+                );
+                if let Some(hash) = msg_hash.filter(|_| !is_ephemeral) {
+                    results.push((hex::encode(hash), direct_link_start_step(report.kind)));
                 }
             }
-        } else {
-            self.push_failed_outbound_state(
-                msg_hash,
-                DeliveryFailureReason::TransportFailed,
-                results,
-            );
+            Err(failure) => {
+                // A raising send() fails the message (LXMRouter.py).
+                let error = failure.error;
+                let failed_message = *failure.message;
+                tracing::warn!(
+                    dest = %crate::short_id(&dest_hex),
+                    attempts,
+                    %error,
+                    reason = "link_start_failed",
+                    "outbound LXMF: failed to start Direct link delivery"
+                );
+                let _ = self
+                    .router
+                    .mark_outbound_failed(&failed_message.message_id());
+                if !self.try_auto_propagation_fallback(
+                    failed_message,
+                    dest_hash,
+                    &error.to_string(),
+                    results,
+                ) {
+                    self.push_failed_outbound_state(
+                        msg_hash,
+                        DeliveryFailureReason::of_link_start(error),
+                        results,
+                    );
+                }
+            }
         }
         self.drain_link_delivery_progress_updates();
     }
@@ -6106,7 +5869,7 @@ impl LxmfManager {
         &mut self,
         message: &LxMessage,
         dest_hash: [u8; 16],
-        reason: &str,
+        failure: DeliveryFailure,
         failed_link: Option<[u8; 16]>,
         link_activated: bool,
     ) -> bool {
@@ -6119,7 +5882,7 @@ impl LxmfManager {
         if !queued {
             return false;
         }
-        let retryable = is_retryable_link_delivery_failure(reason);
+        let retryable = failure != DeliveryFailure::PackFailed;
         if !matches!(
             message.method,
             DeliveryMethod::Direct | DeliveryMethod::Opportunistic
@@ -6128,7 +5891,7 @@ impl LxmfManager {
             let _ = self.router.mark_outbound_failed(&hash);
             return false;
         }
-        let drop_existing = recovery::failure_invalidates_route(reason);
+        let drop_existing = recovery::failure_invalidates_route(failure);
         self.request_path_recovery(dest_hash, failed_link.filter(|_| drop_existing));
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6251,7 +6014,7 @@ impl LxmfManager {
                 CompressionSupport::Unknown => {}
             }
             if compression_support == CompressionSupport::Unsupported
-                && let Some(delivery) = self.link_delivery.as_mut()
+                && let Some(delivery) = self.delivery_links.as_mut()
             {
                 delivery.disable_pending_direct_compression(dest_hash);
             }
@@ -6448,28 +6211,21 @@ impl LxmfManager {
     /// Register the router task for Direct delivery input and local receipts.
     /// Periodic maintenance remains separately scheduled by the embedding task.
     pub fn poll_delivery_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        self.link_delivery
+        self.delivery_links
             .as_mut()
-            .map_or(std::task::Poll::Pending, |ld| ld.poll_ready(cx))
+            .map_or(std::task::Poll::Pending, |links| links.poll_ready(cx))
     }
 
     /// Advance Direct delivery only. Safe to call on packet readiness without
     /// accelerating router jobs, persistence, discovery or automatic downloads.
     pub fn process_delivery_events(&mut self) -> Vec<(String, &'static str)> {
         let mut results = Vec::new();
-        if let Some(ref mut ld) = self.link_delivery {
-            ld.drain_events(&self.known_identities);
-        }
-
-        if let Some(ref mut ld) = self.link_delivery {
-            let delivery_results = ld.tick();
-            for result in delivery_results {
+        if let Some(ref mut links) = self.delivery_links {
+            for result in links.tick() {
                 self.handle_link_delivery_result(result, &mut results);
             }
             self.drain_link_delivery_progress_updates();
         }
-        self.drain_core_backchannel_resource_cancellations();
-
         results
     }
 
@@ -6496,7 +6252,6 @@ impl LxmfManager {
         self.queue_resumable(now, &mut results);
         self.router.process_deferred_stamps();
         self.expire_stamp_search(Instant::now(), &mut results);
-        self.poll_link_key_searches(now, &mut results);
         results.extend(self.prepare_live_outbound(now, Instant::now()));
         self.fail_expired_outbound(now, &mut results);
         results.extend(self.run_router_outbound(now));
@@ -6682,10 +6437,9 @@ impl LxmfManager {
         self.resumable.retain(|send| send.message_id != hash);
         self.opportunistic_in_flight.remove(&hash);
         let queued = self.router.mark_outbound_delivered(&hash);
-        if let Some(delivery) = &mut self.link_delivery {
-            delivery.cancel_delivery_by_message_hash(hash);
+        if let Some(links) = &mut self.delivery_links {
+            links.cancel(&hash);
         }
-        self.drain_core_backchannel_resource_cancellations();
         self.in_flight_propagation.remove(&hash);
 
         self.clear_auto_live_fallback(&hash);
@@ -6718,7 +6472,6 @@ impl LxmfManager {
         };
 
         let mut cancelled = false;
-        self.link_keys.cancel_message(&hash);
         self.clear_auto_live_fallback(&hash);
         let resumable = self.resumable.len();
         self.resumable.retain(|send| send.message_id != hash);
@@ -6734,13 +6487,12 @@ impl LxmfManager {
         cancelled |= self.opportunistic_proofs.contains_key(&hash);
 
         if self
-            .link_delivery
+            .delivery_links
             .as_mut()
-            .is_some_and(|delivery| delivery.cancel_delivery_by_message_hash(hash))
+            .is_some_and(|links| links.cancel(&hash))
         {
             cancelled = true;
         }
-        self.drain_core_backchannel_resource_cancellations();
         if self.router.cancel_outbound(&hash) {
             cancelled = true;
         }
@@ -6761,31 +6513,29 @@ impl LxmfManager {
         results: &mut Vec<(String, &'static str)>,
     ) {
         match result {
-            DeliveryResult::Complete { msg_hash, .. } => {
-                if let Some(hash) = msg_hash {
-                    self.propagation_envelopes.remove(&hash);
-                    self.pending_propagation_envelopes.remove(&hash);
-                    self.opportunistic_proofs.remove(&hash);
-                    self.opportunistic_in_flight.remove(&hash);
-                    self.clear_auto_live_fallback(&hash);
-                    if self.ephemeral_outbound.remove(&hash) {
-                        return;
-                    }
-                    // Propagation deposit confirms node-storage, not recipient
-                    // delivery. Direct/backchannel link delivery is end-to-end.
-                    let state = if let Some(prop_hash) = self.in_flight_propagation.remove(&hash) {
-                        self.completed_propagation_deposits.push(prop_hash);
-                        let _ = self.router.mark_outbound_propagated(&hash);
-                        "propagated"
-                    } else {
-                        let _ = self.router.mark_outbound_delivered(&hash);
-                        "delivered"
-                    };
-                    results.push((hex::encode(hash), state));
+            DeliveryResult::Complete { msg_hash: hash, .. } => {
+                self.propagation_envelopes.remove(&hash);
+                self.pending_propagation_envelopes.remove(&hash);
+                self.opportunistic_proofs.remove(&hash);
+                self.opportunistic_in_flight.remove(&hash);
+                self.clear_auto_live_fallback(&hash);
+                if self.ephemeral_outbound.remove(&hash) {
+                    return;
                 }
+                // Propagation deposit confirms node-storage, not recipient
+                // delivery. Direct/backchannel link delivery is end-to-end.
+                let state = if let Some(prop_hash) = self.in_flight_propagation.remove(&hash) {
+                    self.completed_propagation_deposits.push(prop_hash);
+                    let _ = self.router.mark_outbound_propagated(&hash);
+                    "propagated"
+                } else {
+                    let _ = self.router.mark_outbound_delivered(&hash);
+                    "delivered"
+                };
+                results.push((hex::encode(hash), state));
             }
             DeliveryResult::Rejected {
-                msg_hash,
+                msg_hash: hash,
                 dest_hash,
                 reason,
                 ..
@@ -6795,85 +6545,75 @@ impl LxmfManager {
                     reason = "rejected",
                     "link delivery rejected"
                 );
-                if let Some(hash) = msg_hash {
-                    self.clear_auto_live_fallback(&hash);
-                    if self.ephemeral_outbound.remove(&hash) {
-                        return;
-                    }
-                    if let Some(prop_hash) = self.in_flight_propagation.remove(&hash) {
-                        let failure = DeliveryFailureReason::InboxRejected;
-                        tracing::debug!(%reason, "Offline Inbox node refused a deposit");
-                        self.failed_propagation_deposits
-                            .push((prop_hash, failure.code().to_string()));
-                        let _ = self.router.mark_outbound_rejected(&hash);
-                        self.fail_send(hash, failure, results);
-                        return;
-                    }
-                    let _ = self.router.mark_outbound_rejected(&hash);
-                    results.push((hex::encode(hash), "rejected"));
+                self.clear_auto_live_fallback(&hash);
+                if self.ephemeral_outbound.remove(&hash) {
+                    return;
                 }
+                if let Some(prop_hash) = self.in_flight_propagation.remove(&hash) {
+                    let failure = DeliveryFailureReason::InboxRejected;
+                    tracing::debug!(%reason, "Offline Inbox node refused a deposit");
+                    self.failed_propagation_deposits
+                        .push((prop_hash, failure.code().to_string()));
+                    let _ = self.router.mark_outbound_rejected(&hash);
+                    self.fail_send(hash, failure, results);
+                    return;
+                }
+                let _ = self.router.mark_outbound_rejected(&hash);
+                results.push((hex::encode(hash), "rejected"));
             }
             DeliveryResult::Failed {
                 link_id,
-                msg_hash,
+                msg_hash: hash,
                 dest_hash,
                 message,
+                failure,
                 reason,
                 link_activated,
             } => {
                 tracing::warn!(
                     dest = %crate::short_id(&hex::encode(dest_hash)),
-                    reason = "delivery_failed",
+                    ?failure,
+                    %reason,
                     "link delivery failed"
                 );
-                if let Some(hash) = msg_hash {
-                    if self.ephemeral_outbound.remove(&hash) {
-                        return;
-                    }
-                    if let Some(prop_hash) = self.in_flight_propagation.remove(&hash) {
-                        self.clear_auto_live_fallback(&hash);
-                        let failure = DeliveryFailureReason::of_link_failure(&reason, true);
-                        self.failed_propagation_deposits
-                            .push((prop_hash, failure.code().to_string()));
-                        let _ = self.router.mark_outbound_failed(&hash);
-                        self.fail_send(hash, failure, results);
-                        return;
-                    }
-                    if self.retry_direct_after_link_failure(
-                        &message,
-                        dest_hash,
-                        &reason,
-                        Some(link_id),
-                        link_activated,
-                    ) {
-                        results.push((hex::encode(hash), "routing"));
-                        return;
-                    }
-                    if self.try_auto_propagation_fallback(message, dest_hash, &reason, results) {
-                        return;
-                    }
-                    self.clear_auto_live_fallback(&hash);
-                    self.fail_send(
-                        hash,
-                        DeliveryFailureReason::of_link_failure(&reason, false),
-                        results,
-                    );
-                } else {
-                    let _ = self.retry_direct_after_link_failure(
-                        &message,
-                        dest_hash,
-                        &reason,
-                        Some(link_id),
-                        link_activated,
-                    );
+                if self.ephemeral_outbound.remove(&hash) {
+                    return;
                 }
+                if let Some(prop_hash) = self.in_flight_propagation.remove(&hash) {
+                    self.clear_auto_live_fallback(&hash);
+                    let failure = DeliveryFailureReason::of_link_failure(failure, true);
+                    self.failed_propagation_deposits
+                        .push((prop_hash, failure.code().to_string()));
+                    let _ = self.router.mark_outbound_failed(&hash);
+                    self.fail_send(hash, failure, results);
+                    return;
+                }
+                if self.retry_direct_after_link_failure(
+                    &message,
+                    dest_hash,
+                    failure,
+                    link_id,
+                    link_activated,
+                ) {
+                    results.push((hex::encode(hash), "routing"));
+                    return;
+                }
+                if self.try_auto_propagation_fallback(message, dest_hash, &reason, results) {
+                    return;
+                }
+                self.clear_auto_live_fallback(&hash);
+                self.fail_send(
+                    hash,
+                    DeliveryFailureReason::of_link_failure(failure, false),
+                    results,
+                );
             }
         }
     }
 
     fn drain_link_delivery_progress_updates(&mut self) {
-        let events = if let Some(ref mut ld) = self.link_delivery {
-            ld.take_delivery_events()
+        let events = if let Some(ref mut links) = self.delivery_links {
+            links.take_delivery_events()
         } else {
             Vec::new()
         };
@@ -6887,7 +6627,7 @@ impl LxmfManager {
     fn progress_update_from_link_event(
         event: LxmfDeliveryEvent,
     ) -> Option<LxmfDeliveryProgressUpdate> {
-        let msg_hash = event.msg_hash?;
+        let msg_hash = event.msg_hash;
         let kind = match event.kind {
             LxmfDeliveryEventKind::LinkEstablishing => LxmfDeliveryProgressKind::LinkEstablishing,
             LxmfDeliveryEventKind::LinkEstablished => LxmfDeliveryProgressKind::LinkEstablished,
@@ -6969,7 +6709,7 @@ impl LxmfManager {
                 LxmfDeliveryEventMethod::PropagationDeposit => "propagated",
             },
             progress: event.progress,
-            link_id: Some(hex::encode(event.link_id)),
+            link_id: event.link_id.map(hex::encode),
             dest_hash: hex::encode(event.dest_hash),
             attempts: event.attempts,
             representation: match event.representation {
@@ -7176,41 +6916,27 @@ impl LxmfManager {
             targets.insert(destination);
             let id = message.message_id();
             if self
-                .link_delivery
+                .delivery_links
                 .as_ref()
-                .is_some_and(|ld| ld.message_delivery_snapshot(id).is_some())
+                .is_some_and(|links| links.owns(&id))
             {
                 inputs.link_owned.insert(id);
             }
             if message.method == DeliveryMethod::Direct {
                 inputs.direct_links.insert(
                     destination,
-                    if self.link_keys.searching(&destination) {
-                        DirectReusableLinkState::Pending
-                    } else {
-                        self.direct_link_state_for_planning(destination)
-                    },
+                    self.direct_reusable_link_state_for_router(destination),
                 );
             }
         }
         if let Some(node) = self.router.outbound_propagation_node {
             targets.insert(node);
             inputs.propagation_link = self
-                .link_delivery
+                .delivery_links
                 .as_ref()
-                .and_then(|ld| ld.propagation_link_snapshot(node))
-                .map(|snapshot| {
-                    if snapshot.link_active() && !snapshot.link_closed() {
-                        DirectReusableLinkState::Active
-                    } else {
-                        // A closed session reports its carried messages as delivery results.
-                        DirectReusableLinkState::Pending
-                    }
-                })
-                .unwrap_or(DirectReusableLinkState::None);
-            if self.link_keys.searching(&node) {
-                inputs.propagation_link = DirectReusableLinkState::Pending;
-            }
+                .map_or(DirectReusableLinkState::None, |links| {
+                    links.propagation_link_state(&node)
+                });
         }
         for target in targets {
             if self.known_identities.contains_key(&hex::encode(target)) {
@@ -7221,35 +6947,12 @@ impl LxmfManager {
                     target,
                     RouteInfo {
                         hops: entry.hops,
-                        first_hop_timeout: self
-                            .link_timing(target)
-                            .first_hop_timeout()
-                            .as_secs_f64(),
+                        first_hop_timeout: self.first_hop_timeout(target).as_secs_f64(),
                     },
                 );
             }
         }
         inputs
-    }
-
-    /// Link state the router plans against. A closed session still reports its
-    /// carried messages, and an idle-expired one is discarded on the next start.
-    fn direct_link_state_for_planning(&self, dest_hash: [u8; 16]) -> DirectReusableLinkState {
-        match self.direct_reusable_link_state_for_router(dest_hash) {
-            DirectReusableLinkState::Closed { .. } => {
-                if self
-                    .link_delivery
-                    .as_ref()
-                    .and_then(|ld| ld.direct_link_snapshot(dest_hash))
-                    .is_some_and(|snapshot| snapshot.idle_expired)
-                {
-                    DirectReusableLinkState::None
-                } else {
-                    DirectReusableLinkState::Pending
-                }
-            }
-            state => state,
-        }
     }
 
     /// Direct messages waiting for a pending Link show that they are sending via it.
@@ -7358,38 +7061,7 @@ impl LxmfManager {
         let dest_hex = hex::encode(dest_hash);
         let mut message = message;
         self.apply_peer_lxmf_compression_support(&mut message, None, &dest_hex);
-        if plan == LinkDeliveryPlan::UseLink
-            && self.direct_reusable_link_state(dest_hash) == DirectReusableLinkState::None
-            && self
-                .link_delivery
-                .as_ref()
-                .and_then(|ld| ld.backchannel_link_snapshot(dest_hash))
-                .is_some()
-            && self.lxmf_link_command_tx.is_some()
-            && let Some(ref mut ld) = self.link_delivery
-        {
-            match ld.start_backchannel_delivery(message, dest_hash) {
-                Ok(_) => {
-                    self.drain_core_backchannel_send_commands();
-                    if let Some(hash) = msg_hash.filter(|_| !is_ephemeral) {
-                        results.push((hex::encode(hash), "reusing_backchannel"));
-                    }
-                    return;
-                }
-                Err(err) => {
-                    message = *err.message;
-                    tracing::debug!(
-                        dest = %crate::short_id(&dest_hex),
-                        reason = "backchannel_unavailable",
-                        "LXMF backchannel unavailable; falling back to outbound Direct link"
-                    );
-                }
-            }
-        }
-        let hops = match plan {
-            LinkDeliveryPlan::StartLink { hops } => hops,
-            LinkDeliveryPlan::UseLink => self.delivery_link_hops(dest_hash),
-        };
+        let _ = plan;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -7398,7 +7070,6 @@ impl LxmfManager {
             DirectLinkDeliveryStartInput {
                 message,
                 dest_hash,
-                hops,
                 now,
                 msg_hash,
                 is_ephemeral,
@@ -7426,9 +7097,9 @@ impl LxmfManager {
             if message.method != DeliveryMethod::Propagated
                 || message.state != lxmf_core::constants::MessageState::Outbound
                 || self
-                    .link_delivery
+                    .delivery_links
                     .as_ref()
-                    .is_some_and(|ld| ld.message_delivery_snapshot(message.message_id()).is_some())
+                    .is_some_and(|links| links.owns(&message.message_id()))
             {
                 continue;
             }
@@ -7537,57 +7208,30 @@ impl LxmfManager {
         }
     }
 
+    /// `delivery_remote_identified`: an identified inbound Link carries replies.
     fn drain_backchannel_events(&mut self, results: &mut Vec<(String, &'static str)>) {
-        while let Some(receipt) = self
-            .pending_backchannel_abandon
-            .take()
-            .or_else(|| self.backchannel_abandon_rx.try_recv().ok())
-        {
-            match receipt {
-                BackchannelSendReceipt::Packet {
-                    link_id,
-                    packet_hash,
-                } => {
-                    if let Some(ld) = &mut self.link_delivery
-                        && !ld.abandon_backchannel_packet(link_id, packet_hash)
-                    {
-                        self.pending_backchannel_abandon = Some(BackchannelSendReceipt::Packet {
-                            link_id,
-                            packet_hash,
-                        });
-                        break;
-                    }
-                }
-                BackchannelSendReceipt::Resource {
-                    link_id,
-                    resource_hash,
-                } => {
-                    self.pending_backchannel_resource_cancellations.push_back(
-                        lxmf_core::link_delivery::BackchannelResourceCancelRequest {
-                            link_id,
-                            resource_hash,
-                        },
-                    );
-                }
-            }
-        }
-        self.ensure_link_delivery_backchannel_sender();
+        let _ = results;
         self.expire_pending_direct_link_identifications();
-
         if let Some(rx) = self.lxmf_link_identified_rx.as_mut() {
             let mut identified = Vec::new();
             while let Ok(item) = rx.try_recv() {
                 identified.push(item);
             }
             for (link_id, identity_hash) in identified {
+                let Some(command_tx) = self.lxmf_link_command_tx.clone() else {
+                    continue;
+                };
                 if !self.ensure_link_delivery_manager() {
                     continue;
                 }
                 let dest_hash =
                     Destination::hash_from_name_and_identity(LXMF_APP_NAME, Some(&identity_hash));
                 self.pending_direct_link_identifications.remove(&dest_hash);
-                if let Some(ref mut ld) = self.link_delivery {
-                    ld.register_backchannel(dest_hash, link_id);
+                if let Some(ref mut links) = self.delivery_links {
+                    links.register_backchannel(
+                        dest_hash,
+                        rns_runtime::link_handle::LinkHandle::responder(command_tx, link_id),
+                    );
                 }
                 tracing::info!(
                     link_id = %crate::short_id(&hex::encode(link_id)),
@@ -7598,205 +7242,24 @@ impl LxmfManager {
             }
         }
 
-        let mut backchannel_events = Vec::new();
+        let mut closed = Vec::new();
         if let Some(rx) = self.lxmf_backchannel_event_rx.as_mut() {
-            while let Ok(event) = rx.try_recv() {
-                backchannel_events.push(event);
+            while let Ok(BackchannelLinkEvent::LinkClosed { link_id }) = rx.try_recv() {
+                closed.push(link_id);
             }
         }
-        for event in backchannel_events {
-            match event {
-                BackchannelLinkEvent::PacketWait {
-                    link_id,
-                    packet_hash,
-                    started_at,
-                    timeout,
-                    awaiting_admission,
-                    cancellation,
-                } => {
-                    if let Some(ld) = &mut self.link_delivery {
-                        ld.observe_backchannel_packet_wait(
-                            link_id,
-                            packet_hash,
-                            started_at,
-                            timeout,
-                            awaiting_admission,
-                            cancellation,
-                        );
-                    }
-                }
-                BackchannelLinkEvent::ResourceWait {
-                    link_id,
-                    resource_hash,
-                    started_at,
-                    timeout,
-                } => {
-                    if let Some(ld) = &mut self.link_delivery {
-                        ld.observe_backchannel_resource_wait(
-                            link_id,
-                            resource_hash,
-                            started_at,
-                            timeout,
-                        );
-                    }
-                }
-                BackchannelLinkEvent::PacketProof(proof) => {
-                    if let Some(result) = self.link_delivery.as_mut().and_then(|ld| {
-                        ld.handle_backchannel_packet_proof(proof.link_id, proof.packet_hash)
-                    }) {
-                        self.handle_link_delivery_result(result, results);
-                    }
-                }
-                BackchannelLinkEvent::ResourceConclusion {
-                    link_id,
-                    resource_hash,
-                    conclusion,
-                } => {
-                    let result = self.link_delivery.as_mut().and_then(|ld| match conclusion {
-                        rns_runtime::link_manager::LinkResourceConclusion::Complete => {
-                            ld.handle_backchannel_resource_proof(link_id, resource_hash)
-                        }
-                        rns_runtime::link_manager::LinkResourceConclusion::Rejected => ld
-                            .handle_backchannel_resource_conclusion(
-                                link_id,
-                                resource_hash,
-                                lxmf_core::link_delivery::BackchannelResourceConclusion::Rejected,
-                                "resource rejected",
-                            ),
-                        rns_runtime::link_manager::LinkResourceConclusion::Failed(reason) => ld
-                            .handle_backchannel_resource_conclusion(
-                                link_id,
-                                resource_hash,
-                                lxmf_core::link_delivery::BackchannelResourceConclusion::Failed,
-                                reason,
-                            ),
-                        rns_runtime::link_manager::LinkResourceConclusion::Cancelled => ld
-                            .handle_backchannel_resource_conclusion(
-                                link_id,
-                                resource_hash,
-                                lxmf_core::link_delivery::BackchannelResourceConclusion::Failed,
-                                "resource cancelled",
-                            ),
-                    });
-                    if let Some(result) = result {
-                        self.handle_link_delivery_result(result, results);
-                    }
-                }
-                BackchannelLinkEvent::LinkClosed { link_id } => {
-                    self.pending_direct_link_identifications
-                        .retain(|_, pending| pending.link_id != link_id);
-                    let closed_results = self
-                        .link_delivery
-                        .as_mut()
-                        .map(|ld| ld.fail_backchannel_link(link_id, "link closed"))
-                        .unwrap_or_default();
-                    tracing::debug!(
-                        link_id = %crate::short_id(&hex::encode(link_id)),
-                        failed_deliveries = closed_results.len(),
-                        "LXMF inbound Link closed; removed core backchannel state"
-                    );
-                    for result in closed_results {
-                        self.handle_link_delivery_result(result, results);
-                    }
-                }
+        for link_id in closed {
+            self.pending_direct_link_identifications
+                .retain(|_, pending| pending.link_id != link_id);
+            if let Some(links) = self.delivery_links.as_mut() {
+                links.backchannel_closed(link_id);
             }
+            tracing::debug!(
+                link_id = %crate::short_id(&hex::encode(link_id)),
+                "LXMF inbound Link closed; removed core backchannel"
+            );
         }
-
-        self.drain_core_backchannel_send_commands();
-        self.drain_core_backchannel_resource_cancellations();
         self.drain_link_delivery_progress_updates();
-    }
-
-    fn drain_core_backchannel_send_commands(&mut self) {
-        let Some(rx) = self.lxmf_backchannel_command_rx.as_mut() else {
-            return;
-        };
-        let Some(command_tx) = self.lxmf_link_command_tx.clone() else {
-            while let Ok(command) = rx.try_recv() {
-                let _ = command
-                    .result_tx
-                    .send(Err(BackchannelSendError::TransportUnavailable));
-            }
-            return;
-        };
-
-        while let Ok(command) = rx.try_recv() {
-            if command.result_tx.is_closed() {
-                continue;
-            }
-            let Ok(bridge_slot) = self.backchannel_bridge_slots.clone().try_acquire_owned() else {
-                let _ = command
-                    .result_tx
-                    .send(Err(BackchannelSendError::TransportUnavailable));
-                continue;
-            };
-            let (result_tx, result_rx) = oneshot::channel();
-            let link_id = command.link_id;
-            let link_command = rns_runtime::link_manager::LinkManagerCommand::SendLinkPayload {
-                link_id,
-                payload: command.payload,
-                auto_compress: command.auto_compress,
-                result_tx: Some(result_tx),
-            };
-            match command_tx.try_send(link_command) {
-                Ok(()) => {
-                    let abandon_tx = self.backchannel_abandon_tx.clone();
-                    ratspeak_common::session::spawn(async move {
-                        let _bridge_slot = bridge_slot;
-                        forward_backchannel_receipt(result_rx, command.result_tx, abandon_tx).await;
-                    });
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        link_id = %crate::short_id(&hex::encode(link_id)),
-                        reason = "queue_failed",
-                        "failed to queue LXMF backchannel send command"
-                    );
-                    let _ = command
-                        .result_tx
-                        .send(Err(BackchannelSendError::TransportUnavailable));
-                }
-            }
-        }
-    }
-
-    fn drain_core_backchannel_resource_cancellations(&mut self) {
-        if let Some(ref mut delivery) = self.link_delivery {
-            self.pending_backchannel_resource_cancellations
-                .extend(delivery.take_backchannel_resource_cancellations());
-        }
-
-        let Some(command_tx) = self.lxmf_link_command_tx.as_ref() else {
-            return;
-        };
-        while let Some(request) = self
-            .pending_backchannel_resource_cancellations
-            .front()
-            .copied()
-        {
-            match command_tx.try_reserve() {
-                Ok(permit) => {
-                    self.pending_backchannel_resource_cancellations.pop_front();
-                    permit.send(
-                        rns_runtime::link_manager::LinkManagerCommand::CancelLinkResource {
-                            link_id: request.link_id,
-                            resource_id: request.resource_hash,
-                            direction: rns_runtime::link_manager::LinkResourceDirection::Outbound,
-                            result_tx: None,
-                        },
-                    );
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => break,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    tracing::warn!(
-                        pending = self.pending_backchannel_resource_cancellations.len(),
-                        "LXMF backchannel Resource cancellation channel closed"
-                    );
-                    self.pending_backchannel_resource_cancellations.clear();
-                    break;
-                }
-            }
-        }
     }
 
     fn execute_encrypted_actions(
@@ -7867,34 +7330,16 @@ impl LxmfManager {
             prop = %crate::short_id(&hex::encode(prop_hash)),
             "routing message via propagation node"
         );
-        let _ = self.ensure_link_delivery_manager();
-        let timing = self.link_timing(prop_hash);
-        let hops = match plan {
-            LinkDeliveryPlan::StartLink { hops } => hops,
-            LinkDeliveryPlan::UseLink => self.delivery_link_hops(prop_hash),
-        };
-        if self.opens_propagation_link(prop_hash) && !self.prepare_delivery_link_keys(prop_hash) {
-            self.link_keys.defer(
-                prop_hash,
-                link_stamps::DeferredStart::Propagated {
-                    message_id: hash,
-                    hops,
-                    packed,
-                },
-            );
-            return;
-        }
-        let hardware_mtu = self.next_hop_hardware_mtu(prop_hash);
-        let failure = match self.link_delivery.as_mut() {
-            Some(ld) => {
-                ld.provide_next_hop_hardware_mtu(prop_hash, hardware_mtu);
-                ld.start_packed_delivery_with_timing(
-                    message, prop_hash, hops, packed, false, timing,
-                )
+        let _ = plan;
+        let failure = if self.ensure_link_delivery_manager()
+            && let Some(links) = self.delivery_links.as_mut()
+        {
+            links
+                .start_propagated(message, prop_hash, packed)
                 .err()
                 .map(|failure| DeliveryFailureReason::of_link_start(failure.error))
-            }
-            None => Some(DeliveryFailureReason::TransportFailed),
+        } else {
+            Some(DeliveryFailureReason::TransportFailed)
         };
         match failure {
             None => {
@@ -8150,197 +7595,45 @@ mod tests {
 
     static TEMP_LXMF_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn bridge_packet_receipt(marker: u8) -> rns_runtime::link_manager::LinkPayloadSendReceipt {
-        rns_runtime::link_manager::LinkPayloadSendReceipt::Packet(
-            rns_runtime::link_manager::LinkPacketSendReceipt {
-                link_id: [marker; 16],
-                packet_hash: [marker; 32],
-            },
-        )
-    }
+    type ManagerCommand = rns_runtime::link_manager::LinkManagerCommand;
 
-    #[tokio::test]
-    async fn backchannel_receipt_bridge_closes_before_late_runtime_publication() {
-        let (runtime_tx, runtime_rx) = oneshot::channel();
-        let (owner_tx, owner_rx) = oneshot::channel();
-        let (abandon_tx, mut abandon_rx) = mpsc::channel(1);
-        drop(owner_rx);
-        forward_backchannel_receipt(runtime_rx, owner_tx, abandon_tx).await;
-
-        // The runtime retains this rejected receipt and therefore its exact
-        // cancellation responsibility. No packet key is lost into the bridge.
-        let rejected = runtime_tx.send(Ok(bridge_packet_receipt(1))).unwrap_err();
-        assert!(
-            matches!(rejected, Ok(rns_runtime::link_manager::LinkPayloadSendReceipt::Packet(receipt))
-            if receipt.link_id == [1; 16] && receipt.packet_hash == [1; 32])
+    /// A manager's responder Link, as a backchannel registered for `dest`.
+    fn register_test_backchannel(
+        mgr: &mut LxmfManager,
+        command_tx: &mpsc::Sender<ManagerCommand>,
+        dest: [u8; 16],
+        link_id: [u8; 16],
+    ) {
+        assert!(mgr.ensure_link_delivery_manager());
+        mgr.delivery_links.as_mut().unwrap().register_backchannel(
+            dest,
+            rns_runtime::link_handle::LinkHandle::responder(command_tx.clone(), link_id),
         );
-        assert!(abandon_rx.try_recv().is_err());
     }
 
-    #[tokio::test]
-    async fn backchannel_receipt_bridge_retains_published_receipt_when_abandon_queue_is_full() {
-        use rns_runtime::link_manager::{LinkPayloadSendReceipt, LinkResourceSendReceipt};
-
-        for receipt in [
-            bridge_packet_receipt(2),
-            LinkPayloadSendReceipt::Resource(LinkResourceSendReceipt {
-                link_id: [3; 16],
-                resource_hash: [3; 32],
-            }),
-        ] {
-            let expected = backchannel_receipt_from_runtime(receipt.clone());
-            let (runtime_tx, runtime_rx) = oneshot::channel();
-            let (owner_tx, owner_rx) = oneshot::channel();
-            let (abandon_tx, mut abandon_rx) = mpsc::channel(1);
-            abandon_tx
-                .send(BackchannelSendReceipt::Packet {
-                    link_id: [9; 16],
-                    packet_hash: [9; 32],
-                })
-                .await
-                .unwrap();
-            runtime_tx.send(Ok(receipt)).unwrap();
-            drop(owner_rx);
-            let mut bridge = ratspeak_common::session::spawn(forward_backchannel_receipt(
-                runtime_rx, owner_tx, abandon_tx,
-            ));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), &mut bridge)
-                    .await
-                    .is_err(),
-                "a full cleanup queue must retain the exact receipt, not discard it"
-            );
-            assert!(
-                matches!(abandon_rx.recv().await, Some(BackchannelSendReceipt::Packet { link_id, packet_hash })
-                if link_id == [9; 16] && packet_hash == [9; 32])
-            );
-            tokio::time::timeout(Duration::from_secs(1), bridge)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(abandon_rx.recv().await.unwrap(), expected);
-            assert!(abandon_rx.try_recv().is_err());
-        }
+    /// The next command a backchannel send gives the manager.
+    async fn next_manager_command(
+        command_rx: &mut mpsc::Receiver<ManagerCommand>,
+    ) -> ManagerCommand {
+        tokio::time::timeout(Duration::from_secs(5), command_rx.recv())
+            .await
+            .expect("a manager command")
+            .expect("manager channel open")
     }
 
-    #[tokio::test]
-    async fn backchannel_receipt_bridge_timeout_is_finite_and_rejects_late_publication() {
-        let (runtime_tx, runtime_rx) = oneshot::channel();
-        let (owner_tx, owner_rx) = oneshot::channel();
-        let (abandon_tx, mut abandon_rx) = mpsc::channel(1);
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            forward_backchannel_receipt(runtime_rx, owner_tx, abandon_tx),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            owner_rx.await.unwrap(),
-            Err(BackchannelSendError::TransportUnavailable)
-        ));
-        assert!(runtime_tx.send(Ok(bridge_packet_receipt(4))).is_err());
-        assert!(abandon_rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn backchannel_receipt_bridge_delivers_live_owner_without_abandonment() {
-        let (runtime_tx, runtime_rx) = oneshot::channel();
-        let (owner_tx, owner_rx) = oneshot::channel();
-        let (abandon_tx, mut abandon_rx) = mpsc::channel(1);
-        runtime_tx.send(Ok(bridge_packet_receipt(5))).unwrap();
-        forward_backchannel_receipt(runtime_rx, owner_tx, abandon_tx).await;
-        assert!(
-            matches!(owner_rx.await.unwrap(), Ok(BackchannelSendReceipt::Packet { link_id, packet_hash })
-            if link_id == [5; 16] && packet_hash == [5; 32])
-        );
-        assert!(abandon_rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn backchannel_receipt_bridge_capacity_covers_blocked_cleanup_until_handoff() {
-        use rns_runtime::link_manager::LinkManagerCommand;
-
-        let mut manager = test_manager();
-        assert_eq!(manager.backchannel_bridge_slots.available_permits(), 256);
-        manager.backchannel_bridge_slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let (runtime_tx, mut runtime_rx) = mpsc::channel(2);
-        let (command_tx, command_rx) = mpsc::channel(2);
-        manager.lxmf_link_command_tx = Some(runtime_tx);
-        manager.lxmf_backchannel_command_rx = Some(command_rx);
-        for _ in 0..256 {
-            manager
-                .backchannel_abandon_tx
-                .try_send(BackchannelSendReceipt::Packet {
-                    link_id: [9; 16],
-                    packet_hash: [9; 32],
-                })
-                .unwrap();
-        }
-        let (owner_tx, owner_rx) = oneshot::channel();
-        command_tx
-            .try_send(BackchannelSendCommand {
-                link_id: [6; 16],
-                payload: vec![6],
-                auto_compress: false,
-                result_tx: owner_tx,
-            })
-            .unwrap();
-        manager.drain_core_backchannel_send_commands();
-        assert_eq!(manager.backchannel_bridge_slots.available_permits(), 0);
-        let LinkManagerCommand::SendLinkPayload {
-            result_tx: Some(result_tx),
-            ..
-        } = runtime_rx.try_recv().unwrap()
-        else {
-            panic!("expected one runtime payload command");
-        };
-        result_tx.send(Ok(bridge_packet_receipt(6))).unwrap();
-        drop(owner_rx);
-        tokio::task::yield_now().await;
-
-        // The first send no longer has a message receiver, but its exact
-        // abandoned receipt still owns the helper slot while cleanup is full.
-        let (next_tx, next_rx) = oneshot::channel();
-        command_tx
-            .try_send(BackchannelSendCommand {
-                link_id: [7; 16],
-                payload: vec![7],
-                auto_compress: false,
-                result_tx: next_tx,
-            })
-            .unwrap();
-        manager.drain_core_backchannel_send_commands();
-        assert!(matches!(
-            next_rx.await.unwrap(),
-            Err(BackchannelSendError::TransportUnavailable)
-        ));
-        assert!(runtime_rx.try_recv().is_err());
-        assert_eq!(manager.backchannel_bridge_slots.available_permits(), 0);
-
-        manager.backchannel_abandon_rx.try_recv().unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while manager.backchannel_bridge_slots.available_permits() == 0 {
-                tokio::task::yield_now().await;
+    /// Tick the pool until a delivery ends; returns the router results.
+    async fn delivery_results(mgr: &mut LxmfManager) -> Vec<(String, &'static str)> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let results = mgr.process_delivery_events();
+                if !results.is_empty() {
+                    return results;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap();
-        let mut old = 0;
-        let mut exact = 0;
-        while let Ok(receipt) = manager.backchannel_abandon_rx.try_recv() {
-            match receipt {
-                BackchannelSendReceipt::Packet {
-                    link_id,
-                    packet_hash,
-                } if link_id == [9; 16] && packet_hash == [9; 32] => old += 1,
-                BackchannelSendReceipt::Packet {
-                    link_id,
-                    packet_hash,
-                } if link_id == [6; 16] && packet_hash == [6; 32] => exact += 1,
-                _ => panic!("unexpected cleanup owner"),
-            }
-        }
-        assert_eq!((old, exact), (255, 1));
+        .expect("a delivery ends")
     }
 
     #[cfg(feature = "lxst-voice")]
@@ -8626,73 +7919,6 @@ mod tests {
             rmpv::Value::Array(values),
         ]);
         encode_msgpack_value(&arr)
-    }
-
-    fn next_outbound(rx: &mut mpsc::Receiver<TransportMessage>) -> Vec<u8> {
-        while let Ok(message) = rx.try_recv() {
-            match message {
-                TransportMessage::Outbound(request) => return request.raw.to_vec(),
-                TransportMessage::SendLinkRequest { request, result_tx } => {
-                    result_tx.send(Ok(())).unwrap();
-                    return request.raw.to_vec();
-                }
-                _ => {}
-            }
-        }
-        panic!("expected outbound transport message");
-    }
-
-    fn accept_initiator_endpoint_binding(
-        rx: &mut mpsc::Receiver<TransportMessage>,
-        expected_link_id: [u8; 16],
-        expected_interface_id: rns_transport::messages::InterfaceId,
-    ) {
-        let message = rx.try_recv().expect("expected endpoint binding");
-        let TransportMessage::BindLinkEndpoint {
-            binding,
-            lifecycle_tx,
-            result_tx,
-        } = message
-        else {
-            panic!("expected endpoint binding, got {message:?}");
-        };
-        assert_eq!(binding.link_id, expected_link_id);
-        assert_eq!(binding.interface_id, expected_interface_id);
-        assert_eq!(
-            binding.role,
-            rns_transport::messages::LinkEndpointRole::Initiator
-        );
-        result_tx
-            .send(rns_transport::messages::LinkEndpointBindResult::Bound)
-            .unwrap();
-        std::mem::forget(lifecycle_tx);
-    }
-
-    fn next_initiator_endpoint_outbound(rx: &mut mpsc::Receiver<TransportMessage>) -> Vec<u8> {
-        while let Ok(message) = rx.try_recv() {
-            match message {
-                TransportMessage::SendLinkEndpoint {
-                    role,
-                    request,
-                    result_tx,
-                    ..
-                }
-                | TransportMessage::SendLinkEndpointAndUnbind {
-                    role,
-                    request,
-                    result_tx,
-                    ..
-                } => {
-                    assert_eq!(role, rns_transport::messages::LinkEndpointRole::Initiator);
-                    result_tx
-                        .send(rns_transport::messages::LinkEndpointSendResult::Sent)
-                        .unwrap();
-                    return request.raw.to_vec();
-                }
-                _ => {}
-            }
-        }
-        panic!("expected initiator endpoint transport message");
     }
 
     #[test]
@@ -10722,26 +9948,11 @@ mod tests {
     }
 
     #[test]
-    fn direct_link_hops_follow_cached_route_hops() {
-        let mut mgr = test_manager();
-        let dest = [0x42; 16];
-
-        assert_eq!(mgr.delivery_link_hops(dest), 1);
-
-        mgr.update_route_hop(dest, 4);
-        assert_eq!(mgr.delivery_link_hops(dest), 4);
-
-        mgr.update_route_hop(dest, 0);
-        assert_eq!(mgr.delivery_link_hops(dest), 1);
-    }
-
-    #[test]
     fn identified_lxmf_link_registers_backchannel() {
         let mut mgr = test_manager();
         let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(transport_tx);
-        let (command_tx, _command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(4);
+        let (command_tx, _command_rx) = mpsc::channel::<ManagerCommand>(4);
         let (identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
         let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
         let (_backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
@@ -10757,26 +9968,13 @@ mod tests {
         let dest_hash =
             Destination::hash_from_name_and_identity(LXMF_APP_NAME, Some(&identity_hash));
         assert_eq!(
-            mgr.link_delivery
+            mgr.delivery_links
                 .as_ref()
-                .and_then(|ld| ld.backchannel_link_snapshot(dest_hash))
+                .and_then(|links| links.backchannel_link_snapshot(&dest_hash))
                 .map(|snapshot| snapshot.link_id),
             Some(link_id)
         );
         assert!(results.is_empty());
-    }
-
-    #[test]
-    fn unexpected_runtime_identity_failures_retire_cached_backchannels() {
-        for error in [
-            rns_runtime::link_manager::LinkSendError::IdentityUnavailable,
-            rns_runtime::link_manager::LinkSendError::IdentificationUnavailable,
-        ] {
-            assert_eq!(
-                backchannel_error_from_runtime(error),
-                BackchannelSendError::LinkNotActive
-            );
-        }
     }
 
     #[tokio::test]
@@ -10784,20 +9982,20 @@ mod tests {
         let mut mgr = test_manager();
         let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(transport_tx);
-        let (command_tx, mut command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(4);
+        let (command_tx, mut command_rx) = mpsc::channel::<ManagerCommand>(4);
         let (_identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
         let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
         let (_backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
-        mgr.set_lxmf_link_control(command_tx, direct_tx, identified_rx, backchannel_event_rx);
+        mgr.set_lxmf_link_control(
+            command_tx.clone(),
+            direct_tx,
+            identified_rx,
+            backchannel_event_rx,
+        );
 
         let dest = [0x33; 16];
         let link_id = [0x44; 16];
-        assert!(mgr.ensure_link_delivery_manager());
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .register_backchannel(dest, link_id);
+        register_test_backchannel(&mut mgr, &command_tx, dest, link_id);
 
         let msg = lxmf_core::message::LxMessageDraft::new(
             dest,
@@ -10821,24 +10019,13 @@ mod tests {
         );
         mgr.drain_link_delivery_progress_updates();
         let progress = mgr.take_delivery_progress_updates();
-        assert_eq!(progress.len(), 1);
         assert_eq!(progress[0].msg_id, hex::encode(msg_hash));
         assert_eq!(progress[0].step, "reusing_backchannel");
         assert_eq!(progress[0].progress, Some(0.05));
         assert_eq!(progress[0].link_id, Some(hex::encode(link_id)));
-        assert_eq!(
-            mgr.link_delivery
-                .as_ref()
-                .unwrap()
-                .backchannel_link_snapshot(dest)
-                .unwrap()
-                .queued_deliveries,
-            1
-        );
 
-        let command = command_rx.try_recv().expect("backchannel send command");
-        match command {
-            rns_runtime::link_manager::LinkManagerCommand::SendLinkPayload {
+        match next_manager_command(&mut command_rx).await {
+            ManagerCommand::SendLinkPacketWithReceipt {
                 link_id: command_link,
                 payload,
                 ..
@@ -10846,7 +10033,7 @@ mod tests {
                 assert_eq!(command_link, link_id);
                 assert!(!payload.is_empty());
             }
-            _ => panic!("expected SendLinkPayload command"),
+            _ => panic!("expected a packet on the backchannel"),
         }
     }
 
@@ -10855,26 +10042,27 @@ mod tests {
         let mut mgr = test_manager();
         let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(transport_tx);
-        let (command_tx, mut command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(4);
+        let (command_tx, mut command_rx) = mpsc::channel::<ManagerCommand>(4);
         let (_identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
         let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
         let (_backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
-        mgr.set_lxmf_link_control(command_tx, direct_tx, identified_rx, backchannel_event_rx);
+        mgr.set_lxmf_link_control(
+            command_tx.clone(),
+            direct_tx,
+            identified_rx,
+            backchannel_event_rx,
+        );
 
         let dest = [0x34; 16];
         let dest_hex = hex::encode(dest);
         let link_id = [0x45; 16];
         mgr.peer_lxmf_compression_support
             .insert(dest, CompressionSupport::Unsupported);
-        assert!(mgr.ensure_link_delivery_manager());
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .register_backchannel(dest, link_id);
+        register_test_backchannel(&mut mgr, &command_tx, dest, link_id);
 
+        // Past one Link packet, so it goes as a Resource.
         let msg = mgr
-            .create_final_message(&dest_hex, "direct no bz2", "", DeliveryMethod::Direct)
+            .create_final_message(&dest_hex, &"z".repeat(600), "", DeliveryMethod::Direct)
             .unwrap();
         assert!(!msg.auto_compress);
         let msg_hash = msg.message_id();
@@ -10885,17 +10073,16 @@ mod tests {
             vec![(hex::encode(msg_hash), "reusing_backchannel")]
         );
 
-        let command = command_rx.try_recv().expect("backchannel send command");
-        match command {
-            rns_runtime::link_manager::LinkManagerCommand::SendLinkPayload {
+        match next_manager_command(&mut command_rx).await {
+            ManagerCommand::SendLinkResourceWithReceipt {
                 link_id: command_link,
-                auto_compress,
+                options,
                 ..
             } => {
                 assert_eq!(command_link, link_id);
-                assert!(!auto_compress);
+                assert!(!options.auto_compress);
             }
-            _ => panic!("expected SendLinkPayload command"),
+            _ => panic!("expected a Resource on the backchannel"),
         }
     }
 
@@ -10905,13 +10092,13 @@ mod tests {
         let base = LxmfDeliveryEvent {
             kind: LxmfDeliveryEventKind::TransferStarted,
             method: LxmfDeliveryEventMethod::Direct,
-            link_id: [0x22; 16],
+            link_id: Some([0x22; 16]),
             dest_hash: [0x33; 16],
-            msg_hash: Some(msg_hash),
+            msg_hash,
             attempts: 1,
             progress: Some(0.10),
             representation: DeliveryRepresentation::Resource,
-            link_state: rns_link::link::LinkState::Active,
+            link_state: lxmf_core::delivery_links::DeliveryLinkState::Active,
             delivery_state: DeliveryState::Transferring,
             queued_deliveries: 0,
             in_flight_deliveries: 1,
@@ -10949,8 +10136,7 @@ mod tests {
         let mut mgr = test_manager();
         let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(transport_tx);
-        let (command_tx, mut command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(4);
+        let (command_tx, mut command_rx) = mpsc::channel::<ManagerCommand>(4);
         let (identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
         let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
         let (_backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
@@ -10980,9 +10166,9 @@ mod tests {
         assert_eq!(waiting, vec![(hex::encode(msg_hash), "sending_via_link")]);
         assert!(command_rx.try_recv().is_err());
         assert!(
-            mgr.link_delivery
+            mgr.delivery_links
                 .as_ref()
-                .and_then(|ld| ld.backchannel_link_snapshot(dest))
+                .and_then(|links| links.backchannel_link_snapshot(&dest))
                 .is_none()
         );
 
@@ -10993,9 +10179,8 @@ mod tests {
             vec![(hex::encode(msg_hash), "reusing_backchannel")]
         );
 
-        let command = command_rx.try_recv().expect("backchannel send command");
-        match command {
-            rns_runtime::link_manager::LinkManagerCommand::SendLinkPayload {
+        match next_manager_command(&mut command_rx).await {
+            ManagerCommand::SendLinkPacketWithReceipt {
                 link_id: command_link,
                 payload,
                 ..
@@ -11003,7 +10188,7 @@ mod tests {
                 assert_eq!(command_link, link_id);
                 assert!(!payload.is_empty());
             }
-            _ => panic!("expected SendLinkPayload command"),
+            _ => panic!("expected a packet on the backchannel"),
         }
     }
 
@@ -11012,25 +10197,25 @@ mod tests {
         let mut mgr = test_manager();
         let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(transport_tx);
-        let (command_tx, _command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(4);
+        let (command_tx, _command_rx) = mpsc::channel::<ManagerCommand>(4);
         let (_identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
         let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
         let (backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
-        mgr.set_lxmf_link_control(command_tx, direct_tx, identified_rx, backchannel_event_rx);
+        mgr.set_lxmf_link_control(
+            command_tx.clone(),
+            direct_tx,
+            identified_rx,
+            backchannel_event_rx,
+        );
 
         let dest = [0x35; 16];
         let link_id = [0x45; 16];
-        assert!(mgr.ensure_link_delivery_manager());
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .register_backchannel(dest, link_id);
+        register_test_backchannel(&mut mgr, &command_tx, dest, link_id);
         assert!(
-            mgr.link_delivery
+            mgr.delivery_links
                 .as_ref()
                 .unwrap()
-                .backchannel_link_snapshot(dest)
+                .backchannel_link_snapshot(&dest)
                 .is_some()
         );
 
@@ -11042,10 +10227,10 @@ mod tests {
 
         assert!(results.is_empty());
         assert!(
-            mgr.link_delivery
+            mgr.delivery_links
                 .as_ref()
                 .unwrap()
-                .backchannel_link_snapshot(dest)
+                .backchannel_link_snapshot(&dest)
                 .is_none()
         );
     }
@@ -11055,20 +10240,20 @@ mod tests {
         let mut mgr = test_manager();
         let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(transport_tx);
-        let (command_tx, mut command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(4);
+        let (command_tx, mut command_rx) = mpsc::channel::<ManagerCommand>(4);
         let (_identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
         let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
         let (_backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
-        mgr.set_lxmf_link_control(command_tx, direct_tx, identified_rx, backchannel_event_rx);
+        mgr.set_lxmf_link_control(
+            command_tx.clone(),
+            direct_tx,
+            identified_rx,
+            backchannel_event_rx,
+        );
 
         let dest = [0x36; 16];
         let link_id = [0x46; 16];
-        assert!(mgr.ensure_link_delivery_manager());
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .register_backchannel(dest, link_id);
+        register_test_backchannel(&mut mgr, &command_tx, dest, link_id);
 
         let msg = lxmf_core::message::LxMessageDraft::new(
             dest,
@@ -11091,31 +10276,24 @@ mod tests {
             vec![(hex::encode(msg_hash), "reusing_backchannel")]
         );
 
-        match command_rx.try_recv().expect("backchannel send command") {
-            rns_runtime::link_manager::LinkManagerCommand::SendLinkPayload {
-                result_tx: Some(result_tx),
-                ..
-            } => {
+        match next_manager_command(&mut command_rx).await {
+            ManagerCommand::SendLinkPacketWithReceipt { result_tx, .. } => {
                 result_tx
                     .send(Err(rns_runtime::link_manager::LinkSendError::LinkNotActive))
                     .unwrap();
             }
-            _ => panic!("expected SendLinkPayload command with result channel"),
-        }
-        tokio::task::yield_now().await;
-
-        let delivery_results = mgr.link_delivery.as_mut().unwrap().tick();
-        let mut results = Vec::new();
-        for result in delivery_results {
-            mgr.handle_link_delivery_result(result, &mut results);
+            _ => panic!("expected a packet on the backchannel"),
         }
 
-        assert_eq!(results, vec![(hex::encode(msg_hash), "routing")]);
+        assert_eq!(
+            delivery_results(&mut mgr).await,
+            vec![(hex::encode(msg_hash), "routing")]
+        );
         assert!(
-            mgr.link_delivery
+            mgr.delivery_links
                 .as_ref()
                 .unwrap()
-                .backchannel_link_snapshot(dest)
+                .backchannel_link_snapshot(&dest)
                 .is_none()
         );
         let requeued = mgr
@@ -11129,123 +10307,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordered_backchannel_proof_before_receipt_and_close_marks_delivered() {
-        let mut mgr = test_manager();
-        let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
-        mgr.router.set_transport(transport_tx);
-        let (command_tx, mut command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(4);
-        let (_identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
-        let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
-        let (backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
-        mgr.set_lxmf_link_control(command_tx, direct_tx, identified_rx, backchannel_event_rx);
-
-        let dest = [0x55; 16];
-        let link_id = [0x66; 16];
-        let packet_hash = [0x77; 32];
-        let msg = lxmf_core::message::LxMessageDraft::new(
-            dest,
-            mgr.lxmf_dest_hash,
-            "Proof",
-            "proof event",
-            DeliveryMethod::Direct,
-        )
-        .unwrap();
-        let msg = msg
-            .sign(&mgr.identity.get_signing_key().unwrap())
-            .unwrap()
-            .finalize(None)
-            .unwrap();
-        let msg_hash = msg.message_id();
-        mgr.auto_live_fallback.insert(msg_hash);
-        assert!(mgr.ensure_link_delivery_manager());
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .register_backchannel(dest, link_id);
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .start_backchannel_delivery(msg, dest)
-            .unwrap();
-        mgr.drain_core_backchannel_send_commands();
-        let command = command_rx.try_recv().expect("backchannel send command");
-        let result_tx = match command {
-            rns_runtime::link_manager::LinkManagerCommand::SendLinkPayload {
-                result_tx: Some(result_tx),
-                ..
-            } => result_tx,
-            _ => panic!("expected SendLinkPayload command with result channel"),
-        };
-
-        // Reticulum can validate and publish the remote proof before this
-        // asynchronous adapter observes the local send receipt. Preserve that
-        // exact order so the production tick must reconcile both events.
-        backchannel_event_tx
-            .send(BackchannelLinkEvent::PacketProof(
-                rns_runtime::link_manager::LinkPacketProof {
-                    link_id,
-                    packet_hash,
-                },
-            ))
-            .unwrap();
-        backchannel_event_tx
-            .send(BackchannelLinkEvent::LinkClosed { link_id })
-            .unwrap();
-        result_tx
-            .send(Ok(
-                rns_runtime::link_manager::LinkPayloadSendReceipt::Packet(
-                    rns_runtime::link_manager::LinkPacketSendReceipt {
-                        link_id,
-                        packet_hash,
-                    },
-                ),
-            ))
-            .unwrap();
-        tokio::task::yield_now().await;
-        let results = mgr.tick();
-
-        assert_eq!(results, vec![(hex::encode(msg_hash), "delivered")]);
-        let progress = mgr.take_delivery_progress_updates();
-        let delivered = progress
-            .iter()
-            .find(|update| update.step == "delivered")
-            .expect("delivered progress event");
-        assert_eq!(delivered.msg_id, hex::encode(msg_hash));
-        assert_eq!(delivered.progress, Some(1.0));
-        assert_eq!(delivered.representation, "packet");
-        assert_eq!(mgr.link_delivery.as_ref().unwrap().pending_count(), 0);
-        assert!(
-            mgr.link_delivery
-                .as_ref()
-                .unwrap()
-                .backchannel_link_snapshot(dest)
-                .is_none(),
-            "later Link closure must retire reuse without overriding its earlier proof"
-        );
-        assert!(!mgr.auto_live_fallback.contains(&msg_hash));
-    }
-
-    #[tokio::test]
     async fn outbound_backchannel_resource_rejection_settles_exact_owner() {
         let mut mgr = test_manager();
         let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(transport_tx);
-        let (command_tx, mut command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(4);
+        let (command_tx, mut command_rx) = mpsc::channel::<ManagerCommand>(4);
         let (_identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
         let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
-        let (backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
-        mgr.set_lxmf_link_control(command_tx, direct_tx, identified_rx, backchannel_event_rx);
+        let (_backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
+        mgr.set_lxmf_link_control(
+            command_tx.clone(),
+            direct_tx,
+            identified_rx,
+            backchannel_event_rx,
+        );
 
         let dest = [0x81; 16];
         let link_id = [0x82; 16];
-        let resource_hash = [0x83; 32];
         let msg = lxmf_core::message::LxMessageDraft::new(
             dest,
             mgr.lxmf_dest_hash,
             "Resource rejection",
-            "rejected by receiver",
+            &"r".repeat(600),
             DeliveryMethod::Direct,
         )
         .unwrap();
@@ -11255,150 +10338,42 @@ mod tests {
             .finalize(None)
             .unwrap();
         let msg_hash = msg.message_id();
-        assert!(mgr.ensure_link_delivery_manager());
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .register_backchannel(dest, link_id);
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .start_backchannel_delivery(msg, dest)
-            .unwrap();
-        mgr.drain_core_backchannel_send_commands();
+        register_test_backchannel(&mut mgr, &command_tx, dest, link_id);
+        mgr.queue_and_plan(msg);
 
-        let result_tx = match command_rx.try_recv().expect("backchannel send command") {
-            rns_runtime::link_manager::LinkManagerCommand::SendLinkPayload {
-                result_tx: Some(result_tx),
+        match next_manager_command(&mut command_rx).await {
+            ManagerCommand::SendLinkResourceWithReceipt {
+                conclusion,
+                result_tx,
                 ..
-            } => result_tx,
-            _ => panic!("expected SendLinkPayload command with result channel"),
-        };
-        result_tx
-            .send(Ok(
-                rns_runtime::link_manager::LinkPayloadSendReceipt::Resource(
-                    rns_runtime::link_manager::LinkResourceSendReceipt {
+            } => {
+                result_tx
+                    .send(Ok(rns_runtime::link_manager::LinkResourceSendReceipt {
                         link_id,
-                        resource_hash,
-                    },
-                ),
-            ))
-            .unwrap();
-        tokio::task::yield_now().await;
-        assert!(mgr.tick().is_empty());
-
-        backchannel_event_tx
-            .send(BackchannelLinkEvent::ResourceConclusion {
-                link_id,
-                resource_hash,
-                conclusion: rns_runtime::link_manager::LinkResourceConclusion::Rejected,
-            })
-            .unwrap();
-        assert_eq!(mgr.tick(), vec![(hex::encode(msg_hash), "rejected")]);
-        assert_eq!(mgr.link_delivery.as_ref().unwrap().pending_count(), 0);
+                        resource_hash: [0x83; 32],
+                    }))
+                    .unwrap();
+                conclusion
+                    .send(Err(
+                        rns_runtime::link_session::LinkSessionResourceError::Rejected,
+                    ))
+                    .unwrap();
+            }
+            _ => panic!("expected a Resource on the backchannel"),
+        }
+        assert_eq!(
+            delivery_results(&mut mgr).await,
+            vec![(hex::encode(msg_hash), "rejected")]
+        );
+        assert_eq!(mgr.delivery_links.as_ref().unwrap().pending_count(), 0);
         assert!(
-            mgr.link_delivery
+            mgr.delivery_links
                 .as_ref()
                 .unwrap()
-                .backchannel_link_snapshot(dest)
+                .backchannel_link_snapshot(&dest)
                 .is_some(),
             "receiver rejection is message-terminal, not Link-terminal"
         );
-    }
-
-    #[tokio::test]
-    async fn backchannel_resource_cancel_survives_command_backpressure() {
-        let mut mgr = test_manager();
-        let (transport_tx, _transport_rx) = mpsc::channel::<TransportMessage>(8);
-        mgr.router.set_transport(transport_tx);
-        let (command_tx, mut command_rx) =
-            mpsc::channel::<rns_runtime::link_manager::LinkManagerCommand>(1);
-        let command_fill_tx = command_tx.clone();
-        let (_identified_tx, identified_rx) = mpsc::channel::<([u8; 16], [u8; 16])>(4);
-        let (direct_tx, _direct_rx) = mpsc::unbounded_channel::<(Vec<u8>, [u8; 16])>();
-        let (_backchannel_event_tx, backchannel_event_rx) = mpsc::unbounded_channel();
-        mgr.set_lxmf_link_control(command_tx, direct_tx, identified_rx, backchannel_event_rx);
-
-        let dest = [0x91; 16];
-        let link_id = [0x92; 16];
-        let resource_hash = [0x93; 32];
-        let msg = lxmf_core::message::LxMessageDraft::new(
-            dest,
-            mgr.lxmf_dest_hash,
-            "Resource cancel",
-            "cancel exact transfer",
-            DeliveryMethod::Direct,
-        )
-        .unwrap();
-        let msg = msg
-            .sign(&mgr.identity.get_signing_key().unwrap())
-            .unwrap()
-            .finalize(None)
-            .unwrap();
-        let msg_hash = msg.message_id();
-        assert!(mgr.ensure_link_delivery_manager());
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .register_backchannel(dest, link_id);
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .start_backchannel_delivery(msg, dest)
-            .unwrap();
-        mgr.drain_core_backchannel_send_commands();
-
-        let result_tx = match command_rx.try_recv().expect("backchannel send command") {
-            rns_runtime::link_manager::LinkManagerCommand::SendLinkPayload {
-                result_tx: Some(result_tx),
-                ..
-            } => result_tx,
-            _ => panic!("expected SendLinkPayload command with result channel"),
-        };
-        result_tx
-            .send(Ok(
-                rns_runtime::link_manager::LinkPayloadSendReceipt::Resource(
-                    rns_runtime::link_manager::LinkResourceSendReceipt {
-                        link_id,
-                        resource_hash,
-                    },
-                ),
-            ))
-            .unwrap();
-        tokio::task::yield_now().await;
-        assert!(mgr.tick().is_empty());
-
-        command_fill_tx
-            .try_send(rns_runtime::link_manager::LinkManagerCommand::Announce)
-            .unwrap();
-        assert!(mgr.cancel_outbound_message(&hex::encode(msg_hash)));
-        assert_eq!(mgr.pending_backchannel_resource_cancellations.len(), 1);
-        assert!(matches!(
-            command_rx.try_recv(),
-            Ok(rns_runtime::link_manager::LinkManagerCommand::Announce)
-        ));
-
-        let _ = mgr.tick();
-        match command_rx
-            .try_recv()
-            .expect("retained Resource cancellation")
-        {
-            rns_runtime::link_manager::LinkManagerCommand::CancelLinkResource {
-                link_id: cancelled_link,
-                resource_id,
-                direction,
-                ..
-            } => {
-                assert_eq!(cancelled_link, link_id);
-                assert_eq!(resource_id, resource_hash);
-                assert_eq!(
-                    direction,
-                    rns_runtime::link_manager::LinkResourceDirection::Outbound
-                );
-            }
-            _ => panic!("expected exact CancelLinkResource command"),
-        }
-        assert!(mgr.pending_backchannel_resource_cancellations.is_empty());
     }
 
     #[test]
@@ -11426,8 +10401,8 @@ mod tests {
         let mut results = Vec::new();
         mgr.handle_link_delivery_result(
             DeliveryResult::Rejected {
-                link_id: [0x73; 16],
-                msg_hash: Some(hash),
+                link_id: Some([0x73; 16]),
+                msg_hash: hash,
                 dest_hash: relay,
                 message,
                 reason: "resource rejected".to_string(),
@@ -11564,7 +10539,7 @@ mod tests {
         assert!(mgr.retry_direct_after_link_failure(
             &msg,
             dest,
-            "link establishment timeout",
+            DeliveryFailure::LinkNotEstablished,
             None,
             false
         ));
@@ -11639,7 +10614,7 @@ mod tests {
         assert!(mgr.retry_direct_after_link_failure(
             &msg,
             dest,
-            "link establishment timeout",
+            DeliveryFailure::LinkNotEstablished,
             None,
             false
         ));
@@ -11715,14 +10690,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn direct_delivery_with_current_path_reports_link_establishing() {
-        let _stamps = crate::announce_stamps::test_policy::blocking_unstamped();
+    #[tokio::test]
+    async fn direct_delivery_with_current_path_reports_link_establishing() {
+        let _stamps = crate::announce_stamps::test_policy::unstamped().await;
         let mut mgr = test_manager();
         let dest = [0x46; 16];
         let dest_hex = hex::encode(dest);
         let remote = Identity::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<TransportMessage>(8);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(tx);
         mgr.known_identities
             .insert(dest_hex.clone(), remote.get_public_key());
@@ -11773,45 +10748,21 @@ mod tests {
         assert_eq!(progress[0].method, "direct");
         assert_eq!(progress[0].progress, Some(0.03));
         assert_eq!(progress[0].dest_hash, dest_hex);
-        assert!(progress[0].link_id.is_some());
+        assert!(progress[0].link_id.is_none(), "no Link yet");
 
-        match rx.try_recv().unwrap() {
-            TransportMessage::RegisterDestination {
-                hash,
-                app_name,
-                delivery_tx,
-            } => {
-                assert_eq!(hash.len(), 16);
-                assert_eq!(app_name, "lxmf.delivery.link");
-                assert!(delivery_tx.is_some());
-            }
-            other => panic!("expected RegisterDestination, got {other:?}"),
-        }
-
-        match rx.try_recv().unwrap() {
-            TransportMessage::SendLinkRequest { request, result_tx } => {
-                result_tx.send(Ok(())).unwrap();
-                assert_eq!(request.destination_hash, dest);
-                let (header, _) = rns_wire::header::PacketHeader::unpack(&request.raw)
-                    .expect("link request header");
-                assert_eq!(
-                    header.flags.packet_type,
-                    rns_wire::flags::PacketType::LinkRequest
-                );
-                assert_eq!(header.destination_hash, dest);
-            }
-            other => panic!("expected outbound LinkRequest, got {other:?}"),
-        }
+        let links = mgr.delivery_links.as_ref().unwrap();
+        assert_eq!(links.stats().establishing_links, 1, "one Link is opened");
+        assert!(!links.direct_link_snapshot(&dest).unwrap().link_active());
     }
 
-    #[test]
-    fn tick_direct_delivery_keeps_router_pending_without_duplicate_link_request() {
-        let _stamps = crate::announce_stamps::test_policy::blocking_unstamped();
+    #[tokio::test]
+    async fn tick_direct_delivery_keeps_router_pending_without_duplicate_link_request() {
+        let _stamps = crate::announce_stamps::test_policy::unstamped().await;
         let mut mgr = test_manager();
         let dest = [0x48; 16];
         let dest_hex = hex::encode(dest);
         let remote = Identity::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<TransportMessage>(8);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(tx);
         mgr.known_identities
             .insert(dest_hex.clone(), remote.get_public_key());
@@ -11850,43 +10801,39 @@ mod tests {
         assert_eq!(mgr.router.pending_outbound.len(), 1);
         assert_eq!(mgr.router.pending_outbound[0].message_id(), msg_hash);
 
-        rx.try_recv().expect("destination registration");
-        let TransportMessage::SendLinkRequest { result_tx, .. } =
-            rx.try_recv().expect("initial LinkRequest")
-        else {
-            panic!("typed Link request expected");
-        };
-        result_tx.send(Ok(())).unwrap();
-
         assert_eq!(
             mgr.tick(),
             vec![(hex::encode(msg_hash), "sending_via_link")]
         );
         assert_eq!(mgr.router.pending_outbound.len(), 1);
         assert_eq!(mgr.router.pending_outbound[0].delivery_attempts, 1);
-        assert!(
-            rx.try_recv().is_err(),
-            "pending router-owned Direct message must not emit a second LinkRequest"
-        );
+        let links = mgr.delivery_links.as_ref().unwrap();
+        assert_eq!(links.stats().establishing_links, 1, "one Link is opened");
+        assert!(!links.direct_link_snapshot(&dest).unwrap().link_active());
 
         assert!(
             mgr.tick().is_empty(),
             "pending reusable Direct poll must not re-emit the same sending step"
         );
-        assert!(
-            rx.try_recv().is_err(),
-            "suppressed pending poll must still not emit another LinkRequest"
+        assert_eq!(
+            mgr.delivery_links
+                .as_ref()
+                .unwrap()
+                .stats()
+                .establishing_links,
+            1,
+            "suppressed pending poll must still not open another Link"
         );
     }
 
-    #[test]
-    fn direct_delivery_with_pending_link_waits_without_new_link_request() {
-        let _stamps = crate::announce_stamps::test_policy::blocking_unstamped();
+    #[tokio::test]
+    async fn direct_delivery_with_pending_link_waits_without_new_link_request() {
+        let _stamps = crate::announce_stamps::test_policy::unstamped().await;
         let mut mgr = test_manager();
         let dest = [0x47; 16];
         let dest_hex = hex::encode(dest);
         let remote = Identity::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<TransportMessage>(8);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TransportMessage>(8);
         mgr.router.set_transport(tx);
         mgr.known_identities
             .insert(dest_hex.clone(), remote.get_public_key());
@@ -11931,14 +10878,6 @@ mod tests {
             vec![(hex::encode(first_hash), "link_establishing")]
         );
 
-        rx.try_recv().expect("destination registration");
-        let TransportMessage::SendLinkRequest { result_tx, .. } =
-            rx.try_recv().expect("initial LinkRequest")
-        else {
-            panic!("typed Link request expected");
-        };
-        result_tx.send(Ok(())).unwrap();
-
         let second = lxmf_core::message::LxMessageDraft::new(
             dest,
             mgr.lxmf_dest_hash,
@@ -11969,9 +10908,14 @@ mod tests {
             mgr.router.pending_outbound[second_index].delivery_attempts,
             0
         );
-        assert!(
-            rx.try_recv().is_err(),
-            "pending reusable Direct Link must not emit another LinkRequest"
+        assert_eq!(
+            mgr.delivery_links
+                .as_ref()
+                .unwrap()
+                .stats()
+                .establishing_links,
+            1,
+            "pending reusable Direct Link must not open another Link"
         );
 
         mgr.router.pending_outbound[second_index].delivery_attempts = MAX_DELIVERY_ATTEMPTS;
@@ -12034,9 +10978,9 @@ mod tests {
         assert!(!mgr.auto_live_fallback.contains(&hash));
     }
 
-    #[test]
-    fn terminal_budget_does_not_abort_in_flight_link() {
-        let _stamps = crate::announce_stamps::test_policy::blocking_unstamped();
+    #[tokio::test]
+    async fn terminal_budget_does_not_abort_in_flight_link() {
+        let _stamps = crate::announce_stamps::test_policy::unstamped().await;
         let mut mgr = test_manager();
         let dest = [0x59; 16];
         let node = [0x5A; 16];
@@ -12090,7 +11034,7 @@ mod tests {
         mgr.auto_live_fallback.insert(hash);
 
         assert_eq!(mgr.tick(), vec![(hex::encode(hash), "link_establishing")]);
-        assert_eq!(mgr.link_delivery.as_ref().unwrap().pending_count(), 1);
+        assert_eq!(mgr.delivery_links.as_ref().unwrap().pending_count(), 1);
 
         mgr.router.pending_outbound[0].delivery_attempts = MAX_DELIVERY_ATTEMPTS;
         let results = mgr.tick();
@@ -12102,10 +11046,10 @@ mod tests {
             "an attempt budget must not terminate an in-flight Link operation"
         );
         assert!(
-            mgr.link_delivery
+            mgr.delivery_links
                 .as_ref()
                 .unwrap()
-                .direct_link_snapshot(dest)
+                .direct_link_snapshot(&dest)
                 .is_some()
         );
         assert!(
@@ -12118,48 +11062,26 @@ mod tests {
         assert!(mgr.auto_live_fallback.contains(&hash));
     }
 
-    #[test]
-    fn terminal_budget_does_not_abort_active_resource_delivery() {
-        let _stamps = crate::announce_stamps::test_policy::blocking_unstamped();
-        let mut mgr = test_manager();
-        let dest = [0x69; 16];
-        let node = [0x6A; 16];
+    /// A message larger than one Resource segment, carried over a backchannel
+    /// whose manager keeps the Resource in flight. Returns the manager's commands.
+    async fn active_backchannel_resource(
+        mgr: &mut LxmfManager,
+        dest: [u8; 16],
+        node: [u8; 16],
+    ) -> ([u8; 32], mpsc::Receiver<ManagerCommand>) {
         let dest_hex = hex::encode(dest);
-        let node_hex = hex::encode(node);
-        let remote = Identity::new();
-        let relay = Identity::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<TransportMessage>(512);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TransportMessage>(512);
         mgr.router.set_transport(tx);
         mgr.known_identities
-            .insert(dest_hex.clone(), remote.get_public_key());
+            .insert(dest_hex.clone(), Identity::new().get_public_key());
         mgr.known_identities
-            .insert(node_hex, relay.get_public_key());
+            .insert(hex::encode(node), Identity::new().get_public_key());
         mgr.router.set_stamp_cost(node, 0.0);
         mgr.router.set_outbound_propagation_node(Some(node));
         mgr.configured_propagation_node = Some(node);
         mgr.client_propagation_enabled = true;
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-        mgr.replace_route_hops_from_path_table(&[{
-            let mut entry = PathTableRpcEntry::default();
-            entry.hash = dest;
-            entry.timestamp = now;
-            entry.via = None;
-            entry.hops = 1;
-            entry.expires = now + 60.0;
-            entry.value = None;
-            entry.used = 0.0;
-            entry.lr_cost = None;
-            entry.interface = "test".to_string();
-            entry.interface_id = 1;
-            entry.interface_mode = rns_transport::constants::InterfaceMode::Full;
-            entry.interface_role = rns_transport::messages::InterfaceRole::Normal;
-            entry
-        }]);
-
+        let (command_tx, mut command_rx) = mpsc::channel::<ManagerCommand>(8);
+        register_test_backchannel(mgr, &command_tx, dest, [0x6D; 16]);
         let msg = mgr
             .create_final_message(
                 &dest_hex,
@@ -12168,51 +11090,58 @@ mod tests {
                 DeliveryMethod::Direct,
             )
             .expect("message created");
-
         let hash = msg.message_id();
-        assert!(msg.pack().unwrap().len() > rns_protocol::resource::MAX_EFFICIENT_SIZE);
         mgr.router.try_send(msg).unwrap();
+        assert_eq!(mgr.tick(), vec![(hex::encode(hash), "reusing_backchannel")]);
+        match next_manager_command(&mut command_rx).await {
+            ManagerCommand::SendLinkResourceWithReceipt {
+                link_id,
+                result_tx,
+                progress,
+                conclusion,
+                ..
+            } => {
+                std::mem::forget(progress);
+                result_tx
+                    .send(Ok(rns_runtime::link_manager::LinkResourceSendReceipt {
+                        link_id,
+                        resource_hash: [0x6E; 32],
+                    }))
+                    .unwrap();
+                // The Resource stays in flight until the test ends.
+                std::mem::forget(conclusion);
+            }
+            _ => panic!("expected a Resource on the backchannel"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mgr
+                .delivery_links
+                .as_ref()
+                .unwrap()
+                .message_delivery_snapshot(&hash)
+                .is_none_or(|snapshot| snapshot.delivery_state != DeliveryState::Transferring)
+            {
+                assert!(mgr.process_delivery_events().is_empty());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Resource is transferring");
+        (hash, command_rx)
+    }
 
-        assert_eq!(mgr.tick(), vec![(hex::encode(hash), "link_establishing")]);
-        let request_raw = next_outbound(&mut rx);
-        let (_request_header, request_offset) =
-            rns_wire::header::PacketHeader::unpack(&request_raw).unwrap();
-        let responder_key = rns_crypto::ed25519::Ed25519PrivateKey::generate();
-        let (_responder_link, proof_data) = rns_link::link::Link::new_responder(
-            &request_raw[request_offset..],
-            &responder_key,
-            dest,
-            1,
-        )
-        .unwrap();
-        let responder_pub = responder_key.public_key();
-        let link_id = mgr
-            .link_delivery
-            .as_ref()
-            .unwrap()
-            .direct_link_snapshot(dest)
-            .unwrap()
-            .link_id;
-        assert!(mgr.link_delivery.as_mut().unwrap().handle_link_proof(
-            &link_id,
-            &proof_data,
-            &responder_pub,
-            &responder_pub.to_bytes(),
-            1,
-        ));
-        accept_initiator_endpoint_binding(&mut rx, link_id, 1);
-        let _ = mgr.tick();
-        let _rtt_raw = next_initiator_endpoint_outbound(&mut rx);
-
-        let _ = mgr.tick();
+    #[tokio::test]
+    async fn terminal_budget_does_not_abort_active_resource_delivery() {
+        let _stamps = crate::announce_stamps::test_policy::unstamped().await;
+        let mut mgr = test_manager();
+        let (hash, _commands) = active_backchannel_resource(&mut mgr, [0x69; 16], [0x6A; 16]).await;
         let snapshot = mgr
-            .link_delivery
+            .delivery_links
             .as_ref()
             .unwrap()
-            .message_delivery_snapshot(hash)
-            .expect("resource delivery snapshot");
+            .message_delivery_snapshot(&hash)
+            .unwrap();
         assert_eq!(snapshot.representation, DeliveryRepresentation::Resource);
-        assert_eq!(snapshot.delivery_state, DeliveryState::Transferring);
 
         mgr.auto_live_fallback.insert(hash);
         mgr.router
@@ -12229,13 +11158,7 @@ mod tests {
                 .any(|(msg, step)| msg == &hex::encode(hash) && *step == "propagating"),
             "active Resource delivery must not be aborted by the live retry budget"
         );
-        assert!(
-            mgr.link_delivery
-                .as_ref()
-                .unwrap()
-                .message_delivery_snapshot(hash)
-                .is_some()
-        );
+        assert!(mgr.delivery_links.as_ref().unwrap().owns(&hash));
         assert!(
             mgr.router
                 .pending_outbound
@@ -12246,119 +11169,21 @@ mod tests {
         assert!(mgr.auto_live_fallback.contains(&hash));
     }
 
-    #[test]
-    fn cancel_outbound_message_stops_active_resource_without_propagation() {
-        let _stamps = crate::announce_stamps::test_policy::blocking_unstamped();
+    #[tokio::test]
+    async fn cancel_outbound_message_stops_active_resource_without_propagation() {
+        let _stamps = crate::announce_stamps::test_policy::unstamped().await;
         let mut mgr = test_manager();
-        let dest = [0x6B; 16];
-        let node = [0x6C; 16];
-        let dest_hex = hex::encode(dest);
-        let node_hex = hex::encode(node);
-        let remote = Identity::new();
-        let relay = Identity::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<TransportMessage>(512);
-        mgr.router.set_transport(tx);
-        mgr.known_identities
-            .insert(dest_hex.clone(), remote.get_public_key());
-        mgr.known_identities
-            .insert(node_hex, relay.get_public_key());
-        mgr.router.set_stamp_cost(node, 0.0);
-        mgr.router.set_outbound_propagation_node(Some(node));
-        mgr.configured_propagation_node = Some(node);
-        mgr.client_propagation_enabled = true;
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-        mgr.replace_route_hops_from_path_table(&[{
-            let mut entry = PathTableRpcEntry::default();
-            entry.hash = dest;
-            entry.timestamp = now;
-            entry.via = None;
-            entry.hops = 1;
-            entry.expires = now + 60.0;
-            entry.value = None;
-            entry.used = 0.0;
-            entry.lr_cost = None;
-            entry.interface = "test".to_string();
-            entry.interface_id = 1;
-            entry.interface_mode = rns_transport::constants::InterfaceMode::Full;
-            entry.interface_role = rns_transport::messages::InterfaceRole::Normal;
-            entry
-        }]);
-
-        let msg = mgr
-            .create_final_message(
-                &dest_hex,
-                &"image-like payload".repeat(rns_protocol::resource::MAX_EFFICIENT_SIZE / 18),
-                "",
-                DeliveryMethod::Direct,
-            )
-            .expect("message created");
-
-        let hash = msg.message_id();
-        mgr.router.try_send(msg).unwrap();
-
-        assert_eq!(mgr.tick(), vec![(hex::encode(hash), "link_establishing")]);
-        let request_raw = next_outbound(&mut rx);
-        let (_request_header, request_offset) =
-            rns_wire::header::PacketHeader::unpack(&request_raw).unwrap();
-        let responder_key = rns_crypto::ed25519::Ed25519PrivateKey::generate();
-        let (_responder_link, proof_data) = rns_link::link::Link::new_responder(
-            &request_raw[request_offset..],
-            &responder_key,
-            dest,
-            1,
-        )
-        .unwrap();
-        let responder_pub = responder_key.public_key();
-        let link_id = mgr
-            .link_delivery
-            .as_ref()
-            .unwrap()
-            .direct_link_snapshot(dest)
-            .unwrap()
-            .link_id;
-        assert!(mgr.link_delivery.as_mut().unwrap().handle_link_proof(
-            &link_id,
-            &proof_data,
-            &responder_pub,
-            &responder_pub.to_bytes(),
-            1,
-        ));
-        accept_initiator_endpoint_binding(&mut rx, link_id, 1);
-        let _ = mgr.tick();
-        let _rtt_raw = next_initiator_endpoint_outbound(&mut rx);
-
-        let _ = mgr.tick();
-        assert!(
-            mgr.link_delivery
-                .as_ref()
-                .unwrap()
-                .message_delivery_snapshot(hash)
-                .is_some()
-        );
+        let (hash, mut commands) =
+            active_backchannel_resource(&mut mgr, [0x6B; 16], [0x6C; 16]).await;
 
         mgr.auto_live_fallback.insert(hash);
         assert!(mgr.cancel_outbound_message(&hex::encode(hash)));
-
-        assert!(
-            mgr.link_delivery
-                .as_ref()
-                .unwrap()
-                .message_delivery_snapshot(hash)
-                .is_none()
-        );
-        assert_eq!(
-            mgr.link_delivery
-                .as_ref()
-                .unwrap()
-                .direct_link_snapshot(dest)
-                .unwrap()
-                .delivery_state,
-            DeliveryState::Idle
-        );
+        assert!(!mgr.delivery_links.as_ref().unwrap().owns(&hash));
+        // `cancel_outbound` cancels the Resource.
+        assert!(matches!(
+            next_manager_command(&mut commands).await,
+            ManagerCommand::CancelLinkResource { .. }
+        ));
         assert!(
             !mgr.router
                 .pending_outbound
@@ -12467,8 +11292,8 @@ mod tests {
         let mut results = Vec::new();
         mgr.handle_link_delivery_result(
             DeliveryResult::Rejected {
-                link_id: [0x70; 16],
-                msg_hash: Some(hash),
+                link_id: Some([0x70; 16]),
+                msg_hash: hash,
                 dest_hash: dest,
                 message,
                 reason: "recipient rejected transfer".to_string(),
@@ -14699,7 +13524,7 @@ mod tests {
         assert_eq!(failures[0].code, "propagation_limit_exceeded");
         assert!(failures[0].actual_bytes > 0);
         assert_eq!(failures[0].limit_bytes, 0);
-        assert!(mgr.link_delivery.is_none());
+        assert!(mgr.delivery_links.is_none());
     }
 
     // A remembered announce keeps its costs and dates as last heard, so the
@@ -14977,7 +13802,7 @@ mod tests {
             "identity waits still need retry backoff"
         );
         assert!(
-            mgr.link_delivery.is_none(),
+            mgr.delivery_links.is_none(),
             "propagation link must not start until the message can be encrypted for the recipient"
         );
     }
@@ -15241,42 +14066,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_link_refused_at_its_start_fails_by_the_start_error() {
+    async fn a_link_that_never_opens_retries_direct_and_fails_a_deposit() {
         let _stamps = crate::announce_stamps::test_policy::unstamped().await;
         let mut mgr = test_manager();
         let dest = [0x8D; 16];
         let node = [0x8E; 16];
         let dest_hex = hex::encode(dest);
-        // A closed transport refuses every Link start.
+        // A closed transport opens no Link.
         drop(ready_auto_propagation_fallback(&mut mgr, dest, node));
+        async fn until_settled(mgr: &mut LxmfManager, id: [u8; 32]) -> Vec<(String, &'static str)> {
+            let id = hex::encode(id);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut states = Vec::new();
+                while !states.iter().any(|(msg, step): &(String, &str)| {
+                    *msg == id && matches!(*step, "routing" | "failed")
+                }) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    answered_without_ratchets(mgr);
+                    states.extend(mgr.tick());
+                    states.extend(mgr.process_delivery_events());
+                }
+                states
+            })
+            .await
+            .expect("the delivery settles")
+        }
 
         let direct = mgr
             .create_final_message(&dest_hex, "direct", "", DeliveryMethod::Direct)
             .expect("message created");
         let id = direct.message_id();
+        mgr.router.try_send(direct.clone()).unwrap();
         let mut results = Vec::new();
         mgr.start_direct_link_delivery_with_results(
             DirectLinkDeliveryStartInput {
                 message: direct,
                 dest_hash: dest,
-                hops: 1,
                 now: unix_now(),
                 msg_hash: Some(id),
                 is_ephemeral: false,
             },
             &mut results,
         );
-        assert_eq!(results, [(hex::encode(id), "failed")]);
-        assert_eq!(failure_code(&mut mgr, id), Some("link_interrupted"));
+        assert_eq!(results, [(hex::encode(id), "link_establishing")]);
+        // Python retries a Link that was never activated.
+        assert_eq!(
+            until_settled(&mut mgr, id).await.last(),
+            Some(&(hex::encode(id), "routing"))
+        );
+        mgr.router.pending_outbound.clear();
 
         let deposit = mgr
             .create_final_message(&dest_hex, "deposit", "", DeliveryMethod::Propagated)
             .expect("message created");
         let id = deposit.message_id();
         mgr.router.try_send(deposit).unwrap();
-        let results = finish_pending_propagation(&mut mgr, Vec::new()).await;
-        assert_eq!(results, [(hex::encode(id), "failed")]);
-        assert_eq!(failure_code(&mut mgr, id), Some("link_interrupted"));
+        assert_eq!(
+            until_settled(&mut mgr, id).await.last(),
+            Some(&(hex::encode(id), "failed"))
+        );
+        assert_eq!(failure_code(&mut mgr, id), Some("link_not_established"));
         assert!(!mgr.in_flight_propagation.contains_key(&id));
     }
 

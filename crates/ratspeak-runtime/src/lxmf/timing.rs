@@ -1,8 +1,6 @@
 //! Bounded asynchronous observations from the actual local/shared route owner.
 use super::*;
-use lxmf_core::link_delivery::LinkEstablishmentTiming;
 use rns_runtime::reticulum::ReticulumHandle;
-use rns_transport::messages::{TransportQuery, TransportQueryResponse};
 
 const MAX_OBSERVATIONS: usize = 256;
 const MAX_QUERIES: usize = 8;
@@ -18,40 +16,31 @@ pub(super) struct DeliveryTimingCache {
 struct Observation {
     route: Option<([u8; 16], u8, String)>,
     started: Instant,
-    reply: Option<oneshot::Receiver<(Option<Duration>, Option<u32>)>>,
+    reply: Option<oneshot::Receiver<Option<Duration>>>,
     timeout: Option<Duration>,
-    /// `Transport.next_hop_interface_hw_mtu` from this process's own Transport,
-    /// which Link.py reads for every request.
-    hardware_mtu: Option<u32>,
 }
 
 impl LxmfManager {
-    /// Route Link timing, next-hop MTU and recovery queries through `owner`,
-    /// and follow its `link_mtu_discovery`.
+    /// Route Link timing and recovery queries through `owner`, which opens
+    /// delivery and Inbox Links, as Link.py uses the instance's Transport.
     pub fn set_delivery_timing_owner(&mut self, owner: ReticulumHandle) {
-        self.set_link_endpoint_dispatch_handle(owner.link_endpoint_dispatch_handle());
         self.shared_recovery_owner = (owner.instance_mode
             == rns_runtime::reticulum::InstanceMode::Client)
             .then(|| owner.clone());
-        self.link_mtu_discovery = owner.link_mtu_discovery();
+        if let Some(links) = self.delivery_links.as_mut() {
+            links.set_runtime(owner.clone());
+        }
+        if let Some(client) = self.propagation_client.as_mut() {
+            client.set_runtime(owner.clone());
+        }
         self.delivery_timing = DeliveryTimingCache {
             owner: Some(owner),
             observations: HashMap::new(),
         };
-        let stamper = self.link_owner_stamper();
-        if let Some(ld) = self.link_delivery.as_mut() {
-            ld.set_link_request_stamper(stamper);
-        }
     }
 
-    /// The owners' stamper: keys come from this manager's own search, which
-    /// follows the same policy, so it mostly carries `link_mtu_discovery`.
-    pub(super) fn link_owner_stamper(&self) -> rns_link::stamp::LinkRequestStamper {
-        let mut stamper = rns_link::stamp::LinkRequestStamper::without_recall(
-            rns_runtime::link_stamp::link_stamp_policy(),
-        );
-        stamper.link_mtu_discovery = self.link_mtu_discovery;
-        stamper
+    pub(super) fn delivery_timing_owner(&self) -> Option<ReticulumHandle> {
+        self.delivery_timing.owner.clone()
     }
 
     fn timing_route(&self, dest: [u8; 16]) -> Option<([u8; 16], u8, String)> {
@@ -80,9 +69,8 @@ impl LxmfManager {
         if let Some(entry) = observations.get_mut(&dest) {
             if let Some(reply) = &mut entry.reply {
                 match reply.try_recv() {
-                    Ok((timeout, hardware_mtu)) => {
+                    Ok(timeout) => {
                         entry.timeout = timeout;
-                        entry.hardware_mtu = hardware_mtu;
                         entry.reply = None;
                     }
                     Err(oneshot::error::TryRecvError::Empty)
@@ -111,22 +99,8 @@ impl LxmfManager {
         runtime.spawn(async move {
             tokio::select! {
                 _ = tx.closed() => {}
-                (timeout, mtu) = async {
-                    tokio::join!(
-                        tokio::time::timeout(QUERY_DEADLINE, owner.first_hop_timeout(dest)),
-                        tokio::time::timeout(
-                            QUERY_DEADLINE,
-                            owner.query_transport(TransportQuery::GetNextHopHardwareMtu { dest }),
-                        ),
-                    )
-                } => {
-                    let mtu = match mtu {
-                        Ok(Some(TransportQueryResponse::IntResult(mtu))) => {
-                            u32::try_from(mtu).ok().filter(|mtu| *mtu != 0)
-                        }
-                        _ => None,
-                    };
-                    let _ = tx.send((timeout.ok().and_then(Result::ok), mtu));
+                timeout = tokio::time::timeout(QUERY_DEADLINE, owner.first_hop_timeout(dest)) => {
+                    let _ = tx.send(timeout.ok().and_then(Result::ok));
                 }
             }
         });
@@ -137,7 +111,6 @@ impl LxmfManager {
                 started: Instant::now(),
                 reply: Some(rx),
                 timeout: None,
-                hardware_mtu: None,
             },
         );
         false
@@ -186,27 +159,20 @@ impl LxmfManager {
             })
     }
 
-    /// The next-hop hardware MTU the next Link to `dest` may signal.
-    pub(super) fn next_hop_hardware_mtu(&self, dest: [u8; 16]) -> Option<u32> {
-        self.current_observation(dest)
-            .and_then(|entry| entry.hardware_mtu)
-    }
-
-    pub(super) fn link_timing(&self, dest: [u8; 16]) -> LinkEstablishmentTiming {
+    /// `Reticulum.get_first_hop_timeout` as the owner last answered it.
+    pub(super) fn first_hop_timeout(&self, dest: [u8; 16]) -> Duration {
         self.current_observation(dest)
             .and_then(|entry| entry.timeout)
-            .map(LinkEstablishmentTiming::from_first_hop_timeout)
-            .unwrap_or_default()
+            .unwrap_or(Duration::from_secs_f64(
+                rns_wire::constants::DEFAULT_PER_HOP_TIMEOUT,
+            ))
     }
 
     pub(super) fn packet_retry_window(&self, dest: [u8; 16]) -> Duration {
         let hops = self.route_entries.get(&dest).map(|entry| entry.hops);
         // Unknown routes use the runtime's conservative packet fallback.
         hops.map(|hops| {
-            rns_wire::receipt::receipt_timeout_for_route(
-                self.link_timing(dest).first_hop_timeout(),
-                hops,
-            )
+            rns_wire::receipt::receipt_timeout_for_route(self.first_hop_timeout(dest), hops)
         })
         .unwrap_or(Duration::from_secs(180))
         .max(Duration::from_secs(DELIVERY_RETRY_WAIT))
@@ -229,19 +195,15 @@ mod tests {
                 started: Instant::now(),
                 reply: None,
                 timeout: Some(Duration::from_secs(46)),
-                hardware_mtu: None,
             },
         );
-        assert_eq!(
-            mgr.link_timing(dest).timeout_for_hops(3),
-            Duration::from_secs(64)
-        );
+        assert_eq!(mgr.first_hop_timeout(dest), Duration::from_secs(46));
         mgr.delivery_timing
             .observations
             .get_mut(&dest)
             .unwrap()
             .started = Instant::now() - OBSERVATION_TTL;
-        assert_eq!(mgr.link_timing(dest), LinkEstablishmentTiming::default());
+        assert_eq!(mgr.first_hop_timeout(dest), Duration::from_secs(6));
     }
 
     #[tokio::test]
@@ -278,7 +240,6 @@ mod tests {
                 started: Instant::now(),
                 reply: None,
                 timeout: Some(Duration::from_secs(46)),
-                hardware_mtu: None,
             },
         );
         let (tx, _rx) = mpsc::channel(64);
@@ -292,10 +253,10 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(13)).await;
         mgr.tick();
         let snapshot = mgr
-            .link_delivery
+            .delivery_links
             .as_ref()
             .unwrap()
-            .message_delivery_snapshot(hash)
+            .message_delivery_snapshot(&hash)
             .unwrap();
         assert_eq!(snapshot.delivery_state, DeliveryState::Establishing);
         assert!(mgr.has_bounded_protocol_wait(&hex::encode(hash)));

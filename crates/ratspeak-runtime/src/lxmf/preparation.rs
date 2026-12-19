@@ -442,10 +442,13 @@ mod tests {
         assert!(mgr.ensure_link_delivery_manager());
         let (commands, _receiver) = mpsc::channel(8);
         mgr.lxmf_link_command_tx = Some(commands);
-        mgr.link_delivery
-            .as_mut()
-            .unwrap()
-            .register_backchannel(dest, [1; 16]);
+        mgr.delivery_links.as_mut().unwrap().register_backchannel(
+            dest,
+            rns_runtime::link_handle::LinkHandle::responder(
+                mgr.lxmf_link_command_tx.clone().unwrap(),
+                [1; 16],
+            ),
+        );
         assert_eq!(
             mgr.auto_live_method(&dest_hex, DeliveryProfile::Message),
             DeliveryMethod::Direct
@@ -456,7 +459,7 @@ mod tests {
             mgr.live_preparation.discovery.contains_key(&explicit),
             "explicit packet needs identity discovery despite an unrelated usable Link"
         );
-        mgr.link_delivery = None;
+        mgr.delivery_links = None;
         // Reticulum reports no ratchet once the one it held has expired.
         mgr.set_outbound_ratchets(HashMap::from([(dest, None)]));
         assert_eq!(
