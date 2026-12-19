@@ -4400,18 +4400,12 @@ impl LxmfManager {
 
     pub fn set_runtime_propagation_node(&mut self, node: Option<[u8; 16]>) {
         if let Some(dest) = node {
-            let previous = self.configured_propagation_node;
             self.configured_propagation_node = Some(dest);
-            if let Some(prev) = previous.filter(|p| p != &dest) {
-                self.router.unpeer(&prev);
-            }
             if self.client_propagation_enabled {
                 self.activate_client_propagation_node(dest);
             }
         } else {
-            if let Some(prev) = self.configured_propagation_node.take() {
-                self.router.unpeer(&prev);
-            }
+            self.configured_propagation_node = None;
             self.router.set_outbound_propagation_node(None);
             self.propagation_client = None;
         }
@@ -4436,15 +4430,6 @@ impl LxmfManager {
         self.router.set_outbound_propagation_node(Some(dest));
         // Messages that wait for an Offline Inbox can go again.
         self.wakes.inbox_selected = true;
-
-        // Register as router peer (static_peers blocks LRU rotation).
-        self.router
-            .peers
-            .entry(dest)
-            .or_insert_with(|| lxmf_core::peer::LxmPeer::new(dest));
-        if !self.router.static_peers.contains(&dest) {
-            self.router.static_peers.push(dest);
-        }
 
         if let Some(ref tx) = self.router.transport_tx {
             let mut client = lxmf_core::propagation_client::PropagationClient::new(
