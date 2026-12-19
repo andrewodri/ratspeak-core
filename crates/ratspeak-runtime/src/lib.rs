@@ -3074,10 +3074,9 @@ async fn init_rns_lxmf_inner(state: Arc<AppState>, data_dir: std::path::PathBuf)
                         .and_then(|owner| {
                             let kb = owner.as_ref()?.router.config.propagation_limit_kb.as_f64();
                             // A float cast saturates; NaN and negative limits become 0.
-                            Some(
-                                ((kb * lxmf_core::constants::BYTES_PER_KILOBYTE as f64) as usize)
-                                    .min(64 * 1024 * 1024),
-                            )
+                            Some(lxmf_core::propagation_node::get_response_ceiling(
+                                (kb * lxmf_core::constants::BYTES_PER_KILOBYTE as f64) as usize,
+                            ))
                         })
                         .unwrap_or(0);
                     if !hosted_propagation::install_get_handler(
