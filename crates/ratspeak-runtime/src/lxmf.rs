@@ -4598,10 +4598,8 @@ impl LxmfManager {
         if let Some(ref tx) = self.router.transport_tx {
             let mut client = lxmf_core::propagation_client::PropagationClient::new(
                 tx.clone(),
-                Some(self.identity.get_public_key()),
-                self.identity.get_signing_key(),
+                self.identity.clone(),
             );
-            client.set_link_request_stamper(self.link_owner_stamper());
             client.set_propagation_node(dest);
             client.set_delivery_limit(self.delivery_limit_kb);
             if let Some(state) = self.download_state.as_ref().filter(|s| s.node == dest) {
@@ -6517,15 +6515,8 @@ impl LxmfManager {
         results.extend(self.process_delivery_events());
 
         let mut downloaded = Vec::new();
-        let download_keys_ready = self
-            .router
-            .outbound_propagation_node
-            .is_none_or(|node| self.prepare_download_link_keys(node));
         if let Some(ref mut client) = self.propagation_client {
-            client.drain_events(&self.known_identities);
-            if download_keys_ready {
-                client.tick();
-            }
+            client.tick();
             let transfer_status = client.transfer_status();
             let terminal_state = transfer_status
                 .state
@@ -6555,6 +6546,10 @@ impl LxmfManager {
             downloaded = client.take_downloaded_messages();
             if terminal_state.is_some() {
                 self.last_propagation_admission = transfer_status.admission;
+                // The node listed more than one download fetched: check again soon.
+                if transfer_status.more_available {
+                    self.propagation_check_nudged = true;
+                }
                 client.acknowledge_transfer();
             }
 
@@ -13105,8 +13100,8 @@ mod tests {
         assert!(mgr.get_propagation_status().client.admission_paused);
     }
 
-    #[test]
-    fn auto_propagation_download_poll_requires_ready_relay() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_propagation_download_poll_requires_ready_relay() {
         let mut mgr = test_manager();
         let node = [0x55; 16];
         let node_hex = hex::encode(node);
@@ -13166,8 +13161,8 @@ mod tests {
         (mgr, rx)
     }
 
-    #[test]
-    fn a_returning_network_checks_the_inbox_after_a_minute_not_five() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_returning_network_checks_the_inbox_after_a_minute_not_five() {
         let (mut mgr, _transport) = manager_with_inbox([0x56; 16]);
         let now = unix_now();
         mgr.last_propagation_check = now - NUDGED_PROPAGATION_CHECK_SECS - 30.0;
@@ -13192,8 +13187,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_manual_inbox_check_resets_the_automatic_one() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_manual_inbox_check_resets_the_automatic_one() {
         let (mut mgr, _transport) = manager_with_inbox([0x57; 16]);
         let now = unix_now();
         mgr.last_propagation_check = now - AUTO_PROPAGATION_CHECK_INTERVAL_SECS - 1.0;
@@ -13207,8 +13202,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn propagation_path_timeout_ends_the_sync_and_frees_the_client() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn propagation_path_timeout_ends_the_sync_and_frees_the_client() {
         use rns_transport::messages::{TransportQuery, TransportQueryResponse};
         let mut mgr = test_manager();
         let node = [0x56; 16];
@@ -13224,41 +13219,122 @@ mod tests {
         );
         assert!(mgr.propagation_client.as_mut().unwrap().start_download());
         // Python waits max(PR_PATH_TIMEOUT, path_request_wait) = 10 s for the path.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut ended = false;
-        while Instant::now() < deadline {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(20);
+        let mut waiters = Vec::new();
+        while Instant::now() < deadline && mgr.failed_propagation_syncs.is_empty() {
             while let Ok(message) = rx.try_recv() {
-                if let TransportMessage::Rpc { query, response_tx } = message {
-                    let reply = match query {
-                        TransportQuery::GetInterfaceStats => {
-                            TransportQueryResponse::InterfaceStats(Vec::new())
-                        }
-                        _ => TransportQueryResponse::BoolResult(false),
-                    };
-                    let _ = response_tx.send(reply);
+                match message {
+                    TransportMessage::Rpc { query, response_tx } => {
+                        let _ = response_tx.send(match query {
+                            TransportQuery::GetInterfaceStats => {
+                                TransportQueryResponse::InterfaceStats(Vec::new())
+                            }
+                            _ => TransportQueryResponse::BoolResult(false),
+                        });
+                    }
+                    TransportMessage::AwaitPath { reply, .. } => waiters.push(reply),
+                    _ => {}
                 }
             }
             mgr.tick_with_auto_propagation_download_ready(false);
-            if !mgr.failed_propagation_syncs.is_empty() {
-                ended = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(ended, "a path timeout must end the sync");
-        assert_eq!(mgr.failed_propagation_syncs[0].0, node);
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        assert_eq!(
+            mgr.failed_propagation_syncs,
+            vec![(node, "sync_no_path".to_string())]
+        );
         assert_eq!(
             mgr.propagation_client.as_ref().map(|client| client.state()),
             Some(lxmf_core::propagation_client::PropagationClientState::Idle)
         );
     }
 
-    #[test]
-    fn propagation_link_loss_is_a_failed_sync_and_frees_the_client() {
-        use rns_transport::messages::{TransportQuery, TransportQueryResponse};
+    /// A transport actor that heard `node` announce over an interface whose
+    /// packets go nowhere; the receiver sees what was sent.
+    async fn silent_node() -> (
+        tokio::sync::mpsc::Sender<TransportMessage>,
+        [u8; 16],
+        tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) {
+        use rns_transport::constants::{InterfaceDirection, InterfaceMode};
+        use rns_transport::messages::{InboundPacket, InterfaceEntry};
+        use rns_wire::flags::{
+            DestinationType, HeaderType, PacketFlags, PacketType, TransportType,
+        };
+        let (actor, tx) = rns_transport::actor::TransportActor::new();
+        let (driver_tx, driver_rx) = tokio::sync::mpsc::channel(64);
+        let entry = InterfaceEntry::new(
+            "silent".into(),
+            InterfaceMode::Full,
+            InterfaceDirection::bidirectional(),
+            1_000_000,
+            500,
+            driver_tx,
+        );
+        let owner = entry.owner.clone();
+        tx.send(TransportMessage::RegisterInterface { id: 1, entry })
+            .await
+            .unwrap();
+        tx.send(TransportMessage::SetStampPolicy {
+            policy: rns_transport::stamps::StampPolicy {
+                stamps_enforced: false,
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        tokio::spawn(actor.run());
+        let identity = Identity::new();
+        let node = Destination::hash_from_name_and_identity(
+            ratspeak_common::LXMF_PROPAGATION_APP_NAME,
+            Some(&identity.hash),
+        );
+        let mut raw = rns_wire::header::PacketHeader {
+            flags: PacketFlags {
+                header_type: HeaderType::Header1,
+                context_flag: false,
+                transport_type: TransportType::Broadcast,
+                destination_type: DestinationType::Single,
+                packet_type: PacketType::Announce,
+            },
+            hops: 0,
+            transport_id: None,
+            destination_hash: node,
+            context: rns_wire::context::PacketContext::None,
+        }
+        .pack();
+        raw.extend(
+            rns_identity::announce::AnnounceData::create(
+                &identity,
+                ratspeak_common::LXMF_PROPAGATION_APP_NAME,
+                None,
+                None,
+            )
+            .unwrap()
+            .pack(),
+        );
+        tx.send(TransportMessage::InterfaceEvent {
+            interface_id: 1,
+            owner,
+            message: Box::new(TransportMessage::Inbound(InboundPacket {
+                raw: raw.into(),
+                interface_id: 1,
+                rssi: None,
+                snr: None,
+                q: None,
+            })),
+        })
+        .await
+        .unwrap();
+        (tx, node, driver_rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn propagation_link_loss_is_a_failed_sync_and_frees_the_client() {
         let mut mgr = test_manager();
-        let node = [0x57; 16];
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<TransportMessage>(64);
+        let (tx, node, mut sent) = silent_node().await;
         mgr.router.set_transport(tx);
         mgr.client_propagation_enabled = true;
         mgr.configured_propagation_node = Some(node);
@@ -13268,32 +13344,19 @@ mod tests {
             AdmissionEpochs::default(),
             Vec::new(),
         );
-        mgr.known_identities
-            .insert(hex::encode(node), Identity::new().get_public_key());
         assert!(mgr.propagation_client.as_mut().unwrap().start_download());
         // The path is there; the node never answers the link request.
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut link_requested = false;
         while Instant::now() < deadline && mgr.failed_propagation_syncs.is_empty() {
-            while let Ok(message) = rx.try_recv() {
-                match message {
-                    TransportMessage::Rpc { query, response_tx } => {
-                        let _ = response_tx.send(match query {
-                            TransportQuery::GetInterfaceStats => {
-                                TransportQueryResponse::InterfaceStats(Vec::new())
-                            }
-                            TransportQuery::GetNextHopHardwareMtu { .. } => {
-                                TransportQueryResponse::IntResult(-1)
-                            }
-                            _ => TransportQueryResponse::BoolResult(true),
-                        });
-                    }
-                    TransportMessage::SendLinkRequest { .. } => link_requested = true,
-                    _ => {}
-                }
+            while let Ok(raw) = sent.try_recv() {
+                link_requested |=
+                    rns_wire::header::PacketHeader::unpack(&raw).is_ok_and(|(header, _)| {
+                        header.flags.packet_type == rns_wire::flags::PacketType::LinkRequest
+                    });
             }
             mgr.tick_with_auto_propagation_download_ready(false);
-            std::thread::sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(link_requested, "the sync reached the link request");
         assert_eq!(

@@ -12,8 +12,6 @@ type KeySearchReply = oneshot::Receiver<Result<EphemeralKeys, LinkStampError>>;
 pub(super) struct LinkKeySearches {
     pending: HashMap<[u8; 16], Search>,
     ready: HashMap<[u8; 16], EphemeralKeys>,
-    /// The node whose keys the inbox client holds for its next Link.
-    download_keys_given: Option<[u8; 16]>,
 }
 
 struct Search {
@@ -41,16 +39,12 @@ pub(super) enum DeferredStart {
         hops: u8,
         packed: Vec<u8>,
     },
-    Download,
 }
 
 impl DeferredStart {
-    fn message_id(&self) -> Option<[u8; 32]> {
+    fn message_id(&self) -> [u8; 32] {
         match self {
-            Self::Direct { message_id, .. } | Self::Propagated { message_id, .. } => {
-                Some(*message_id)
-            }
-            Self::Download => None,
+            Self::Direct { message_id, .. } | Self::Propagated { message_id, .. } => *message_id,
         }
     }
 }
@@ -60,12 +54,9 @@ impl LinkKeySearches {
         self.pending.contains_key(dest)
     }
 
-    /// Record what to open when the search for `dest` ends. A message start
-    /// takes precedence over a download, which searches again afterwards.
+    /// Record what to open when the search for `dest` ends.
     pub(super) fn defer(&mut self, dest: [u8; 16], start: DeferredStart) {
-        if let Some(search) = self.pending.get_mut(&dest)
-            && (search.start.is_none() || !matches!(start, DeferredStart::Download))
-        {
+        if let Some(search) = self.pending.get_mut(&dest) {
             search.start = Some(start);
         }
     }
@@ -76,7 +67,7 @@ impl LinkKeySearches {
             search
                 .start
                 .as_ref()
-                .is_none_or(|start| start.message_id().as_ref() != Some(message_id))
+                .is_none_or(|start| start.message_id() != *message_id)
         });
     }
 }
@@ -159,47 +150,6 @@ impl LxmfManager {
         }
     }
 
-    /// Before the inbox client links to `node`, search its keys; `false` holds
-    /// the client back while the search runs.
-    pub(super) fn prepare_download_link_keys(&mut self, node: [u8; 16]) -> bool {
-        let linking = self.propagation_client.as_ref().is_some_and(|client| {
-            client.state() == lxmf_core::propagation_client::PropagationClientState::PathRequested
-        });
-        if !linking {
-            self.link_keys.download_keys_given = None;
-            return true;
-        }
-        if self.link_keys.download_keys_given == Some(node) {
-            return true;
-        }
-        match self.link_request_keys(node) {
-            None => {
-                self.link_keys.defer(node, DeferredStart::Download);
-                false
-            }
-            Some(keys) => {
-                if let Some(client) = self.propagation_client.as_mut() {
-                    client.provide_link_request_keys(node, keys);
-                    self.link_keys.download_keys_given = Some(node);
-                }
-                true
-            }
-        }
-    }
-
-    fn still_linking(&self, node: [u8; 16], start: &DeferredStart) -> bool {
-        match start {
-            DeferredStart::Download => {
-                self.router.outbound_propagation_node == Some(node)
-                    && self.propagation_client.as_ref().is_some_and(|client| {
-                        client.state()
-                            == lxmf_core::propagation_client::PropagationClientState::PathRequested
-                    })
-            }
-            DeferredStart::Direct { .. } | DeferredStart::Propagated { .. } => true,
-        }
-    }
-
     /// Open the Links whose keys were found; a failed search closes its
     /// never-activated Link as Python's `__stamp_failed` does.
     pub(super) fn poll_link_key_searches(
@@ -226,27 +176,7 @@ impl LxmfManager {
             else {
                 continue;
             };
-            let Some(message_id) = start.message_id() else {
-                match keys {
-                    // Keys belong to the Link being opened; nobody is opening it any more.
-                    Some(keys) if self.still_linking(dest, &start) => {
-                        self.link_keys.ready.insert(dest, keys);
-                    }
-                    Some(_) => {}
-                    None => {
-                        tracing::info!(
-                            node = %crate::short_id(&hex::encode(dest)),
-                            "link request stamp generation failed for message download"
-                        );
-                        if let Some(client) = self.propagation_client.as_mut() {
-                            client.cancel_download();
-                            self.failed_propagation_syncs
-                                .push((dest, "sync_failed".to_string()));
-                        }
-                    }
-                }
-                continue;
-            };
+            let message_id = start.message_id();
             let Some(message) = self
                 .router
                 .pending_outbound
@@ -279,7 +209,6 @@ impl LxmfManager {
                     LinkDeliveryPlan::StartLink { hops },
                     results,
                 ),
-                DeferredStart::Download => {}
                 DeferredStart::Propagated { hops, packed, .. } => {
                     self.ready_propagation.insert(message_id, packed);
                     self.deliver_propagated_over_link(
@@ -291,29 +220,5 @@ impl LxmfManager {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lxmf::tests::test_manager;
-
-    #[test]
-    fn keys_found_after_the_client_stopped_linking_are_dropped() {
-        let mut mgr = test_manager();
-        let (reply_tx, reply) = oneshot::channel();
-        assert!(reply_tx.send(Ok(EphemeralKeys::generate())).is_ok());
-        mgr.link_keys.pending.insert(
-            [1; 16],
-            Search {
-                start: Some(DeferredStart::Download),
-                reply,
-                _cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
-            },
-        );
-        mgr.poll_link_key_searches(0.0, &mut Vec::new());
-        assert!(mgr.link_keys.pending.is_empty());
-        assert!(mgr.link_keys.ready.is_empty());
     }
 }
