@@ -368,5 +368,11 @@ var coreCss = sourceByName['10-network-settings.css'];
 assert(coreCss.includes('.activity-gate { flex: 1; min-height: 0; overflow-y: auto; padding: 24px; }'), 'the Activity gate scrolls when tall');
 assert(/\.host-gate \{\s*display: flex; overflow-y: auto;/.test(sourceByName['11-network-app.css']),
     'the service gate centres through the kit chain and scrolls when tall');
+// A size container has no width of its own: in the gate's centred column it would wrap every word.
+sources.forEach(function(source) {
+    (source.text.match(/[^{}]+\{[^}]*container-type: inline-size[^}]*\}/g) || []).forEach(function(rule) {
+        assert(/align-self: stretch|width:/.test(rule), source.name + ' sizes its container from outside: ' + rule.trim());
+    });
+});
 
 console.log('CSS contract tests passed');
