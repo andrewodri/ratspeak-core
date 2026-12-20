@@ -629,11 +629,15 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     });
 }
 
+/// The app menu's Quit, which is the menu-bar item's Turn off.
+#[cfg(target_os = "macos")]
+const APP_QUIT: &str = "app_quit";
+
 /// An accessory app shows no menu bar, but these keys still reach the window.
-/// No Quit: quitting is the menu-bar item's, and it stops the network too.
+/// Quit stops the network too, so it asks as the menu-bar item does.
 #[cfg(target_os = "macos")]
 fn accessory_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
     let app = Submenu::with_items(
         handle,
         PRODUCT_NAME,
@@ -642,6 +646,16 @@ fn accessory_menu(handle: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<
             &PredefinedMenuItem::about(handle, None, None)?,
             &PredefinedMenuItem::separator(handle)?,
             &PredefinedMenuItem::hide(handle, None)?,
+            &PredefinedMenuItem::hide_others(handle, None)?,
+            &PredefinedMenuItem::show_all(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &MenuItem::with_id(
+                handle,
+                APP_QUIT,
+                format!("Quit {PRODUCT_NAME}"),
+                true,
+                Some("CmdOrCtrl+Q"),
+            )?,
         ],
     )?;
     let edit = Submenu::with_items(
@@ -705,7 +719,11 @@ pub fn run() {
         }
     }));
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(accessory_menu);
+    let builder = builder.menu(accessory_menu).on_menu_event(|app, event| {
+        if event.id() == APP_QUIT {
+            tray::turn_off(app);
+        }
+    });
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder
         .manage(tray::PendingRoute::default())

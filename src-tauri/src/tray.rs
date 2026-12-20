@@ -337,7 +337,7 @@ pub(crate) fn open_at(app: &AppHandle, route: Value) {
 /// Turn off names the apps that go offline, then stops the network and closes
 /// this app. On Linux the window asks: rfd's Linux message dialogs need zenity
 /// and read its absence as Cancel, which would leave no way out.
-fn turn_off(app: &AppHandle) {
+pub(crate) fn turn_off(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         // Read at the click: the menu may be a moment behind the network.
@@ -613,6 +613,30 @@ mod tests {
         );
         assert_eq!(off_label(false), "Turn off Ratspeak Core…");
         assert_eq!(off_label(true), "Close Ratspeak Core");
+    }
+
+    /// macOS's app menu carries the standard items, and its Quit (Cmd-Q) is
+    /// this menu's Turn off, which stops the network cleanly.
+    #[test]
+    fn the_app_menus_quit_is_turn_off() {
+        let lib = include_str!("lib.rs");
+        let menu = &lib[lib.find("fn accessory_menu(").unwrap()..];
+        let app = &menu[..menu.find("let edit").unwrap()];
+        for item in [
+            "about(",
+            "hide(",
+            "hide_others(",
+            "show_all(",
+            "APP_QUIT",
+            "\"CmdOrCtrl+Q\"",
+        ] {
+            assert!(app.contains(item), "{item}");
+        }
+        assert!(lib.contains("if event.id() == APP_QUIT {\n            tray::turn_off(app);"));
+        assert!(
+            !app.contains("PredefinedMenuItem::quit("),
+            "never the abrupt quit"
+        );
     }
 
     #[test]
