@@ -216,7 +216,7 @@ async fn ways_and_servers(state: &AppState) -> (NetworkStatus, Vec<WayItem>) {
             items: auto,
         });
     }
-    let lora = group(&["rnode"]);
+    let lora = group(&["rnode", "benshi"]);
     if !lora.is_empty() {
         ways.push(NetworkWay {
             kind: WayKind::Lora,

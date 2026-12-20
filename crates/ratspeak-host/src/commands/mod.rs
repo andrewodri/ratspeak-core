@@ -3,6 +3,7 @@
 //! delegate blocking work to `db::spawn_db` or a worker task.
 
 pub mod activity;
+pub mod benshi;
 pub mod ble;
 pub mod bridge;
 pub mod browser;

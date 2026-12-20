@@ -105,6 +105,14 @@
         "$ref": "#/outputs/InterfaceQueued"
       }
     },
+    "add_benshi_radio": {
+      "args": {
+        "$ref": "#/inputs/AddBenshiRadio"
+      },
+      "reply": {
+        "$ref": "#/outputs/InterfaceQueued"
+      }
+    },
     "add_contact": {
       "args": {
         "$ref": "#/inputs/AddContact"
@@ -194,6 +202,14 @@
       },
       "reply": {
         "$ref": "#/outputs/AppSettings"
+      }
+    },
+    "api_benshi_radio_states": {
+      "args": {
+        "$ref": "#/inputs/GetBenshiRadioStates"
+      },
+      "reply": {
+        "$ref": "#/outputs/BenshiRadioStates"
       }
     },
     "api_ble_available": {
@@ -1591,6 +1607,14 @@
         "$ref": "#/outputs/InterfaceQueued"
       }
     },
+    "remove_benshi_radio": {
+      "args": {
+        "$ref": "#/inputs/RemoveBenshiRadio"
+      },
+      "reply": {
+        "$ref": "#/outputs/InterfaceQueued"
+      }
+    },
     "remove_bridge_device": {
       "args": {
         "$ref": "#/inputs/RemoveBridgeDevice"
@@ -1852,6 +1876,14 @@
       },
       "reply": {
         "$ref": "#/outputs/ChannelRoomSaved"
+      }
+    },
+    "scan_benshi_radios": {
+      "args": {
+        "$ref": "#/inputs/ScanBenshiRadios"
+      },
+      "reply": {
+        "$ref": "#/outputs/BenshiRadioScan"
       }
     },
     "scan_ble_devices": {
@@ -2380,6 +2412,14 @@
       },
       "reply": {
         "$ref": "#/outputs/InterfaceQueued"
+      }
+    },
+    "update_benshi_radio": {
+      "args": {
+        "$ref": "#/inputs/UpdateBenshiRadio"
+      },
+      "reply": {
+        "$ref": "#/outputs/BenshiRadioSaved"
       }
     },
     "update_lora_interface": {
@@ -3068,6 +3108,59 @@
       },
       "required": [
         "args"
+      ],
+      "type": "object"
+    },
+    "AddBenshiRadio": {
+      "properties": {
+        "args": {
+          "$ref": "#/inputs/AddBenshiRadioArgs"
+        }
+      },
+      "required": [
+        "args"
+      ],
+      "type": "object"
+    },
+    "AddBenshiRadioArgs": {
+      "properties": {
+        "callsign": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "make_default": {
+          "default": false,
+          "type": "boolean"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nickname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "radio_control": {
+          "default": false,
+          "type": "boolean"
+        },
+        "ssid": {
+          "default": 0,
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "callsign"
       ],
       "type": "object"
     },
@@ -4936,6 +5029,9 @@
     "GetAvailableGames": {
       "type": "object"
     },
+    "GetBenshiRadioStates": {
+      "type": "object"
+    },
     "GetBleAvailability": {
       "type": "object"
     },
@@ -6324,6 +6420,21 @@
       ],
       "type": "object"
     },
+    "RemoveBenshiRadio": {
+      "properties": {
+        "forget": {
+          "default": false,
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "RemoveBridgeDevice": {
       "properties": {
         "deviceId": {
@@ -6985,6 +7096,15 @@
       "required": [
         "hub_destination_hash"
       ],
+      "type": "object"
+    },
+    "ScanBenshiRadios": {
+      "properties": {
+        "radioControl": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "ScanBleDevices": {
@@ -8768,6 +8888,46 @@
       },
       "required": [
         "old_name"
+      ],
+      "type": "object"
+    },
+    "UpdateBenshiRadio": {
+      "properties": {
+        "args": {
+          "$ref": "#/inputs/UpdateBenshiRadioArgs"
+        }
+      },
+      "required": [
+        "args"
+      ],
+      "type": "object"
+    },
+    "UpdateBenshiRadioArgs": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "make_default": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "nickname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "radio_control": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
       ],
       "type": "object"
     },
@@ -11234,6 +11394,165 @@
         "nic",
         "reason",
         "platform"
+      ],
+      "type": "object"
+    },
+    "BenshiRadioEntry": {
+      "properties": {
+        "command_service": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "iface_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "in_range": {
+          "type": "boolean"
+        },
+        "is_default": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nickname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "radio_control": {
+          "type": "boolean"
+        },
+        "rssi": {
+          "format": "int16",
+          "maximum": 32767,
+          "minimum": -32768,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "saved": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "in_range",
+        "saved",
+        "is_default",
+        "radio_control"
+      ],
+      "type": "object"
+    },
+    "BenshiRadioSaved": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "is_default": {
+          "type": "boolean"
+        },
+        "nickname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "radio_control": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "is_default",
+        "radio_control"
+      ],
+      "type": "object"
+    },
+    "BenshiRadioScan": {
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "radios": {
+          "items": {
+            "$ref": "#/outputs/BenshiRadioEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "radios"
+      ],
+      "type": "object"
+    },
+    "BenshiRadioState": {
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fault": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "retry_in_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "type": "string"
+        },
+        "status": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "state",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BenshiRadioStates": {
+      "properties": {
+        "radios": {
+          "items": {
+            "$ref": "#/outputs/BenshiRadioState"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "radios"
       ],
       "type": "object"
     },
@@ -16979,6 +17298,13 @@
           },
           "type": "array"
         },
+        "benshi": {
+          "default": [],
+          "items": {
+            "$ref": "#/outputs/ConfiguredInterface"
+          },
+          "type": "array"
+        },
         "ble_peer": {
           "default": [],
           "items": {
@@ -17044,6 +17370,7 @@
         "backbone_client",
         "backbone_server",
         "ble_peer",
+        "benshi",
         "transport",
         "mobile_hardware",
         "lifecycle"
