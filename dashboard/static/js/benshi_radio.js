@@ -271,7 +271,8 @@
     };
     B.openEdit = function(name) {
         var iface = savedIface(name);
-        if (!iface || !K() || typeof K().dialog !== 'function') return;
+        if (!iface) { fail(null, name + ' isn’t saved any more. Remove it to disconnect, then add the radio again.'); return; }
+        if (!K() || typeof K().dialog !== 'function') return;
         var p = openDialog('Edit ' + name, { editing: true, step: 'form' });
         // The saved radio's nickname and switches come from a scan's saved rows.
         p.radio = { id: iface.device, name: null, nickname: null, is_default: false, radio_control: false, iface_name: name };

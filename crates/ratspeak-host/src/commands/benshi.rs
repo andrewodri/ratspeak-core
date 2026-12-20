@@ -162,7 +162,7 @@ pub async fn add_benshi_radio(
     let iface_name = interface_name(&args, nickname.as_deref());
     let config_dir = active_rns_config_dir(&state_arc);
 
-    with_rns_config_lock(&state_arc, || {
+    let previous = with_rns_config_lock(&state_arc, || {
         let ifaces = crate::rns_config::get_all_interfaces(&config_dir);
         let mut store = load_store(&config_dir)?;
         // Another kind of interface already has this name.
@@ -205,11 +205,15 @@ pub async fn add_benshi_radio(
         if args.make_default || store.default_radio().is_none() {
             store.set_default(Some(&id)).map_err(AppError::internal)?;
         }
-        // One interface per radio: an earlier one under another name goes.
-        if let Some(previous) = iface_for_radio(&benshi_entries(&ifaces), &store, &id)
-            && previous != iface_name
+        // One interface per radio: an earlier one under another name (the
+        // radio was renamed) goes, from the config here and from the running
+        // network in `start_live`.
+        let previous = iface_for_radio(&benshi_entries(&ifaces), &store, &id)
+            .filter(|previous| previous != &iface_name);
+        if let Some(previous) = &previous
+            && !crate::rns_config::remove_interface(&config_dir, previous)
         {
-            crate::rns_config::remove_interface(&config_dir, &previous);
+            return Err(AppError::internal("Config write error"));
         }
         if !crate::rns_config::add_benshi_interface(
             &config_dir,
@@ -222,21 +226,26 @@ pub async fn add_benshi_radio(
         ) {
             return Err(AppError::internal("Config write error"));
         }
-        save_store(&config_dir, &store)
+        save_store(&config_dir, &store)?;
+        Ok::<_, AppError>(previous)
     })?;
 
+    if let Some(previous) = &previous {
+        forget_interface_lifecycle(&state_arc, [previous]);
+    }
     emit_hub_interfaces(
         &state_arc,
         crate::rns_config::get_all_interfaces(&config_dir),
     );
-    start_live(&state_arc, &iface_name, &config_dir);
+    start_live(&state_arc, &iface_name, previous, &config_dir);
     Ok(queued_as(iface_name))
 }
 
 /// Start the saved section `name` in the running network, replacing a
 /// running one of that name. Without a running network it starts with the
-/// next network start.
-fn start_live(state: &Arc<AppState>, name: &str, config_dir: &Path) {
+/// next network start. `previous` is the radio's interface under its old
+/// name, stopped first so a renamed radio doesn't keep a second link.
+fn start_live(state: &Arc<AppState>, name: &str, previous: Option<String>, config_dir: &Path) {
     let st = Arc::clone(state);
     let name = name.to_string();
     let config_dir = config_dir.to_path_buf();
@@ -259,6 +268,9 @@ fn start_live(state: &Arc<AppState>, name: &str, config_dir: &Path) {
             );
             return;
         };
+        if let Some(previous) = &previous {
+            teardown_by_name(&handle, previous).await;
+        }
         teardown_by_name(&handle, &name).await;
         let started = match section_config(&config_dir, &name) {
             Ok(config) => spawn(&handle, &config).await,
@@ -398,10 +410,14 @@ pub async fn remove_benshi_radio(
     let config_dir = active_rns_config_dir(&state_arc);
     with_rns_config_lock(&state_arc, || {
         let ifaces = crate::rns_config::get_all_interfaces(&config_dir);
-        let entry = benshi_entries(&ifaces)
+        // A radio still running without a saved section (left over from an
+        // earlier version) is only stopped, below.
+        let Some(entry) = benshi_entries(&ifaces)
             .into_iter()
             .find(|entry| entry["name"].as_str() == Some(name.as_str()))
-            .ok_or_else(|| AppError::not_found("That radio isn't saved."))?;
+        else {
+            return Ok(());
+        };
         if !crate::rns_config::remove_interface(&config_dir, &name) {
             return Err(AppError::internal("Config write error"));
         }

@@ -126,15 +126,17 @@
             var trouble = status === 'pending' && typeof connectTroubleText === 'function' ? connectTroubleText(live) : '';
             // A connection that could not start at the network's start says so here, not in a toast.
             var startup = status === 'pending' && typeof interfaceStartupWarning === 'function' ? interfaceStartupWarning(name) : null;
-            var batt = a.section === 'lora' && status === 'up' && a.ifaceType !== 'benshi' ? radioBattery(name, live) : null;
+            // A running Benshi radio with no saved section (renamed in an earlier version) is still one.
+            var ifaceType = a.ifaceType || (String(iface.type || '').indexOf('BenshiKISS') >= 0 ? 'benshi' : a.ifaceType);
+            var batt = a.section === 'lora' && status === 'up' && ifaceType !== 'benshi' ? radioBattery(name, live) : null;
             // A Benshi radio says what its link is doing (looking, connecting, not transmitting).
-            var benshi = a.ifaceType === 'benshi' && RS.benshi ? RS.benshi.stateFor(name) : null;
+            var benshi = ifaceType === 'benshi' && RS.benshi ? RS.benshi.stateFor(name) : null;
             if (benshi && benshi.state === 'transmit_stuck' && status === 'up') status = 'pending';
             var benshiWords = benshi && status === 'pending' && RS.benshi ? RS.benshi.words(benshi) : '';
             return {
                 benshi: benshi,
                 batt: batt,
-                id: name, name: display, kind: a.section, ifaceType: a.ifaceType, iface: iface, status: status,
+                id: name, name: display, kind: a.section, ifaceType: ifaceType, iface: iface, status: status,
                 tx: live ? live.txb || 0 : 0, rx: live ? live.rxb || 0 : 0,
                 peers: live && live.peers != null ? live.peers : null, clients: live && live.clients != null ? live.clients : null,
                 pub: a.section === 'tcp' ? publicServerFor(iface) : null, joined: a.ifaceType === 'joined',
