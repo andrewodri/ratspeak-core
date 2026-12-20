@@ -179,20 +179,22 @@ async function main() {
         { tone: 'warning', meta: 'Ratspeak 1.1 is still open', actions: [], locked: false });
     assert.deepStrictEqual(plain(c.hostEmptyStateModel(c.normalizeHostState(IN_USE))), {
         title: 'Ratspeak 1.1 is still open',
-        description: 'Quit it, and Ratspeak picks up your messages and identities from there.',
+        description: 'Quit it to continue. It may still be running in the menu bar.',
         action: 'quit_old',
         label: 'Quit Ratspeak 1.1',
         busy: true
     }, 'd-old-open: it waits, and carries on by itself once 1.1 quits');
-    assert.strictEqual(c.hostEmptyStateModel(c.normalizeHostState({ state: 'absent', blocked: 'profile_in_use' })).action, '',
-        'where the old app cannot be asked to quit, the line only');
+    var IN_TRAY = c.hostEmptyStateModel(c.normalizeHostState({ state: 'absent', blocked: 'profile_in_use' }));
+    assert.deepStrictEqual([IN_TRAY.action, IN_TRAY.description],
+        ['', 'Quit it to continue. It may still be running in the tray: choose Quit Ratspeak from its icon.'],
+        'where the old app cannot be asked to quit, the line says where to quit it');
     // d-adopting: the one-time update's steps, done up to the current stage.
     var ADOPTING = c.normalizeHostState({ state: 'absent', blocked: 'adopting', adopting: { stage: 'update', bytes: 48 * 1024 * 1024 } });
     assert.deepStrictEqual(plain(c.hostStatusModel(ADOPTING, null)),
         { tone: 'progress', meta: 'Updating your data…', actions: [], locked: false });
     var adopting = c.hostEmptyStateModel(ADOPTING);
     assert.deepStrictEqual([adopting.title, adopting.description, adopting.action],
-        ['Updating your data for Ratspeak 2', 'This happens once and takes a moment.', '']);
+        ['Updating your data', 'This happens once and takes a moment.', '']);
     assert.deepStrictEqual(plain(adopting.steps), [
         { label: 'Save a copy of your 1.1 data', state: 'done', meta: '48 MB' },
         { label: 'Update messages and contacts', state: 'running', meta: '' },

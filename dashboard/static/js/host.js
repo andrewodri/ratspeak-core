@@ -141,11 +141,14 @@ function hostEmptyStateModel(state) {
             label: 'Get the update'
         };
     }
-    // Ratspeak 1.1 holds the data; the host starts by itself once it quits.
+    // Ratspeak 1.1 holds the data; the host starts by itself once it quits. With
+    // its window closed 1.1 keeps running from its menu bar or tray icon.
     if (state.blocked === 'profile_in_use') {
         return {
             title: 'Ratspeak 1.1 is still open',
-            description: 'Quit it, and Ratspeak picks up your messages and identities from there.',
+            description: state.can_quit_old
+                ? 'Quit it to continue. It may still be running in the menu bar.'
+                : 'Quit it to continue. It may still be running in the tray: choose Quit Ratspeak from its icon.',
             action: state.can_quit_old ? 'quit_old' : '',
             label: state.can_quit_old ? 'Quit Ratspeak 1.1' : '',
             busy: true
@@ -153,7 +156,7 @@ function hostEmptyStateModel(state) {
     }
     if (state.blocked === 'adopting') {
         return {
-            title: 'Updating your data for Ratspeak 2',
+            title: 'Updating your data',
             description: 'This happens once and takes a moment.',
             action: '',
             label: '',
