@@ -1,6 +1,7 @@
 //! Adopting a Ratspeak 1.x profile through the host: only with consent, one
 //! owner record while it holds the profile, the reason left behind when it
-//! cannot open it, the one-time notice, and one identity creation.
+//! cannot open it, the one-time notice, one identity creation, a PIN identity,
+//! and a record a stopped update left.
 
 use std::path::Path;
 
@@ -214,4 +215,76 @@ async fn a_held_profile_is_never_adopted() {
         owner::read_failure(root.path()).is_none(),
         "a busy profile is not the host's to mark"
     );
+}
+
+/// A PIN-protected identity needs no PIN to update: its vault is saved and
+/// kept as it is, and the identity waits locked for its PIN.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_identity_is_adopted_without_its_pin() {
+    let root = tempfile::tempdir().unwrap();
+    production_profile(root.path());
+    let identity = root
+        .path()
+        .join(".ratspeak/identities/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1");
+    std::fs::create_dir_all(&identity).unwrap();
+    let vault = br#"{"version":1,"kdf":"argon2id","token":"sealed"}"#;
+    std::fs::write(identity.join("identity.enc"), vault).unwrap();
+
+    let host = start(root.path(), true).await.unwrap();
+    assert_eq!(
+        owner::read_owner(root.path()).unwrap().phase,
+        Phase::Serving
+    );
+    assert_eq!(std::fs::read(identity.join("identity.enc")).unwrap(), vault);
+    let saved = root.path().join(format!(
+        ".ratspeak/{}/identities/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1/identity.enc",
+        ratspeak_host::db::adoption::COPY_DIR
+    ));
+    assert_eq!(std::fs::read(saved).unwrap(), vault);
+    let (client, _events) = HostClient::connect(host.endpoint(), ClientKind::NetworkApp, "test")
+        .await
+        .unwrap();
+    let info = json(&client, "host_info", json!({})).await;
+    assert_eq!(info["adoption"]["state"], "done");
+    assert_eq!(info["identity"]["locked"], true, "{info}");
+    drop(client);
+    host.stop().await;
+}
+
+/// A host stopped mid-update (a restart, a logout) leaves its record. Once its
+/// pid names another process, Ratspeak 1.1 holding the profile reads as 1.1,
+/// never as an update that is still saving its copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_left_mid_update_never_hides_ratspeak_1x() {
+    let root = tempfile::tempdir().unwrap();
+    production_profile(root.path());
+    let left = owner::OwnerRecord {
+        app: "ratspeakd".into(),
+        version: "1.0.1".into(),
+        // Now this test's process, which started after the record was written.
+        pid: std::process::id(),
+        phase: Phase::Adopting,
+        stage: Some("copy".into()),
+        bytes: None,
+    };
+    owner::write_owner(root.path(), &left).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(root.path().join(owner::OWNER_RECORD_FILE))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    let lock = std::fs::File::create(root.path().join(ratspeak_ipc::OWNER_LOCK_FILE)).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(owner::holder(root.path()).unwrap(), owner::Holder::OldApp);
+
+    // Once 1.1 quits, the update starts over and finishes.
+    drop(lock);
+    assert_eq!(owner::holder(root.path()).unwrap(), owner::Holder::Nobody);
+    let host = start(root.path(), true).await.unwrap();
+    assert_eq!(
+        owner::read_owner(root.path()).unwrap().phase,
+        Phase::Serving
+    );
+    host.stop().await;
 }

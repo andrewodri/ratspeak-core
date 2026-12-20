@@ -142,10 +142,119 @@ pub fn holder(data_root: &Path) -> io::Result<Holder> {
     if !crate::host_running(data_root)? {
         return Ok(Holder::Nobody);
     }
+    let written = std::fs::metadata(data_root.join(OWNER_RECORD_FILE))
+        .and_then(|meta| meta.modified())
+        .ok();
     Ok(match read_owner(data_root) {
-        Some(record) if process_alive(record.pid) => Holder::Host(record),
+        Some(record) if wrote_record(record.pid, written) => Holder::Host(record),
         _ => Holder::OldApp,
     })
+}
+
+/// How far a process's start and a file's time may disagree for one moment.
+#[cfg(feature = "transport")]
+const CLOCK_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether `pid` still names the process that wrote its record at `written`:
+/// one of this user's, started no later. A host stopped mid-update (a restart,
+/// a logout) leaves its record, and its pid soon names some other process.
+#[cfg(feature = "transport")]
+fn wrote_record(pid: u32, written: Option<std::time::SystemTime>) -> bool {
+    #[cfg(unix)]
+    let ours = libc::pid_t::try_from(pid)
+        // SAFETY: signal 0 only checks that the process exists and may be signalled.
+        .is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+    #[cfg(not(unix))]
+    let ours = process_alive(pid);
+    ours && match (process_started(pid), written) {
+        (Some(started), Some(written)) => started <= written + CLOCK_SLACK,
+        _ => true,
+    }
+}
+
+/// When a process started, where the system says.
+#[cfg(all(feature = "transport", target_os = "macos"))]
+pub fn process_started(pid: u32) -> Option<std::time::SystemTime> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: `info` is a zeroed out-parameter of `size` bytes.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then(|| {
+        std::time::UNIX_EPOCH
+            + std::time::Duration::new(info.pbi_start_tvsec, 0)
+            + std::time::Duration::from_micros(info.pbi_start_tvusec)
+    })
+}
+
+#[cfg(all(feature = "transport", any(target_os = "linux", target_os = "android")))]
+pub fn process_started(pid: u32) -> Option<std::time::SystemTime> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22, counted past the parenthesised name, which may hold spaces.
+    let ticks: u64 = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()?;
+    let boot: u64 = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    // SAFETY: sysconf only reads a system constant.
+    let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    (hz > 0).then(|| {
+        std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(boot)
+            + std::time::Duration::from_millis(ticks.saturating_mul(1000) / hz)
+    })
+}
+
+#[cfg(all(feature = "transport", windows))]
+pub fn process_started(pid: u32) -> Option<std::time::SystemTime> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // 100 ns ticks from 1601 to 1970.
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut times = [zero; 4];
+    // SAFETY: a handle opened here is closed here; the out-parameters are ours.
+    let ok = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let [created, exited, kernel, user] = &mut times;
+        let ok = GetProcessTimes(handle, created, exited, kernel, user) != 0;
+        CloseHandle(handle);
+        ok
+    };
+    let created = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+    let since_epoch = created.checked_sub(UNIX_EPOCH_TICKS).filter(|_| ok)?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(since_epoch.saturating_mul(100)))
+}
+
+#[cfg(all(
+    feature = "transport",
+    not(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        windows
+    ))
+))]
+pub fn process_started(_pid: u32) -> Option<std::time::SystemTime> {
+    None
 }
 
 /// Whether a process with this id runs now.
@@ -204,6 +313,20 @@ mod tests {
         assert_eq!(holder(root.path()).unwrap(), Holder::OldApp);
 
         let live = record(std::process::id());
+        write_owner(root.path(), &live).unwrap();
+        assert_eq!(holder(root.path()).unwrap(), Holder::Host(live.clone()));
+
+        // A record from before its pid's process started is a stopped host's,
+        // its pid since taken by another process.
+        assert!(process_started(std::process::id()).is_some());
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(root.path().join(OWNER_RECORD_FILE))
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert_eq!(holder(root.path()).unwrap(), Holder::OldApp);
         write_owner(root.path(), &live).unwrap();
         assert_eq!(holder(root.path()).unwrap(), Holder::Host(live));
 
