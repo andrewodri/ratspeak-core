@@ -259,7 +259,7 @@ fn sync_file(path: &Path) -> io::Result<()> {
 
 /// Windows copies keep a read-only attribute, which would refuse the
 /// writable handle the flush needs; the copy drops it.
-fn copy_durably(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_writable(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::copy(from, to)?;
     #[cfg(windows)]
     {
@@ -270,6 +270,31 @@ fn copy_durably(from: &Path, to: &Path) -> io::Result<()> {
             std::fs::set_permissions(to, permissions)?;
         }
     }
+    Ok(())
+}
+
+fn copy_durably(from: &Path, to: &Path) -> io::Result<()> {
+    copy_writable(from, to)?;
+    sync_file(to)
+}
+
+/// One of many copies, durable once a [`sync_file`] follows the last. On
+/// Apple systems `sync_all` also empties the drive's cache (F_FULLFSYNC),
+/// several milliseconds each; a plain fsync per file and that one flush
+/// after keep a profile's thousands of small files from taking minutes.
+fn copy_one_of_many(from: &Path, to: &Path) -> io::Result<()> {
+    copy_writable(from, to)?;
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(to)?;
+        // SAFETY: `file` owns the descriptor for the whole call.
+        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_vendor = "apple"))]
     sync_file(to)
 }
 
@@ -322,7 +347,6 @@ fn save_copy(
         .ok_or_else(|| AdoptionError::at("copy", "the profile path is not UTF-8"))?;
     conn.execute("VACUUM INTO ?1", [target_str])
         .map_err(|error| AdoptionError::at("copy", error))?;
-    sync_file(&target).map_err(fail)?;
     let identities = dir.join("identities");
     for (path, _) in copied_identity_files(&identities).map_err(fail)? {
         let relative = path
@@ -332,8 +356,9 @@ fn save_copy(
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(fail)?;
         }
-        copy_durably(&path, &to).map_err(fail)?;
+        copy_one_of_many(&path, &to).map_err(fail)?;
     }
+    sync_file(&target).map_err(fail)?;
     let check = Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| AdoptionError::at("copy", error))?;
     let matches =

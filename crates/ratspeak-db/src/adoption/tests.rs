@@ -151,6 +151,55 @@ fn a_failing_step_rolls_back_everything() {
     assert_eq!(super::record(root.path()), None);
 }
 
+/// A PIN-protected identity is saved as its vault, never opened; a busy
+/// network's ratchets, one file each, are saved with it.
+#[test]
+fn a_pin_identity_and_many_small_files_are_saved_as_they_are() {
+    let root = production_profile();
+    let identity = root.path().join(".ratspeak/identities").join(ADA);
+    std::fs::remove_file(identity.join("identity")).unwrap();
+    std::fs::write(
+        identity.join("identity.enc"),
+        br#"{"version":1,"token":"sealed"}"#,
+    )
+    .unwrap();
+    std::fs::write(identity.join("identity.seed"), b"sealed seed").unwrap();
+    let ratchets = identity.join("ratchets/received");
+    std::fs::create_dir_all(&ratchets).unwrap();
+    for n in 0..2000u32 {
+        std::fs::write(ratchets.join(format!("{n:032x}")), n.to_be_bytes()).unwrap();
+    }
+    adopt(root.path(), &mut no_progress())
+        .unwrap()
+        .expect("a 1.x profile is adopted");
+    let copy = root
+        .path()
+        .join(".ratspeak")
+        .join(COPY_DIR)
+        .join("identities")
+        .join(ADA);
+    for name in ["identity.enc", "identity.seed"] {
+        assert_eq!(
+            std::fs::read(copy.join(name)).unwrap(),
+            std::fs::read(identity.join(name)).unwrap()
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(copy.join("ratchets/received"))
+            .unwrap()
+            .count(),
+        2000
+    );
+    assert_eq!(
+        std::fs::read(
+            copy.join("ratchets/received")
+                .join(format!("{:032x}", 1999))
+        )
+        .unwrap(),
+        1999u32.to_be_bytes()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_copy_that_cannot_be_saved_stops_the_update_before_any_change() {
