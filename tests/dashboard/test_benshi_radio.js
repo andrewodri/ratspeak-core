@@ -31,8 +31,10 @@ function kit(log) {
                 const attrs = m[1];
                 const value = (/value="([^"]*)"/.exec(attrs) || [])[1] || '';
                 return {
-                    value: key in box.values ? box.values[key] : value,
-                    checked: key in box.values ? !!box.values[key] : / checked/.test(attrs),
+                    get value() { return key in box.values ? box.values[key] : value; },
+                    set value(v) { box.values[key] = v; },
+                    get checked() { return key in box.values ? !!box.values[key] : / checked/.test(attrs); },
+                    set checked(v) { box.values[key] = !!v; },
                     focus() {},
                 };
             };
@@ -222,10 +224,11 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
         assert.match(d.body.innerHTML, /Another connection is already called “Base”/);
     }
 
-    // Edit opens the form for a saved radio's interface and fills it from the scan's saved row.
+    // Edit opens the form for a saved radio's interface and fills its switches from the scan's
+    // saved row, keeping a nickname typed while the scan ran.
     {
         const t = load({
-            replies: { scan_benshi_radios: { radios: radios } },
+            replies: { scan_benshi_radios: { radios: radios }, add_benshi_radio: { queued: true, iface_name: 'Car' } },
             benshi: [{ name: 'Base', type: 'BenshiKISSInterface', device: 'AAAA-1111', callsign: 'VE3ABC', ssid: '7' }],
         });
         t.B.openEdit('Base');
@@ -233,10 +236,15 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
         assert.equal(d.title, 'Edit Base');
         assert.match(d.body.innerHTML, /data-benshi="callsign"[^>]*value="VE3ABC"/);
         assert.match(d.body.innerHTML, /data-benshi="ssid"[^>]*value="7"/);
-        await tick();
-        assert.match(d.body.innerHTML, /data-benshi="default" checked/);
         assert.doesNotMatch(d.foot.innerHTML, /Back/);
         assert.match(d.foot.innerHTML, />Save</);
+        d.set('nickname', 'Car');
+        await tick();
+        d.click('data-benshi', 'save');
+        await tick();
+        const sent = t.invoked.filter(c => c[0] === 'add_benshi_radio')[0][1].args;
+        assert.equal(sent.nickname, 'Car');
+        assert.equal(sent.make_default, true);
     }
 
     // Remove asks first, and can forget the radio too.

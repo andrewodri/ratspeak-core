@@ -206,15 +206,10 @@ pub async fn add_benshi_radio(
             store.set_default(Some(&id)).map_err(AppError::internal)?;
         }
         // One interface per radio: an earlier one under another name (the
-        // radio was renamed) goes, from the config here and from the running
-        // network in `start_live`.
+        // radio was renamed) is replaced in the same config write, and
+        // stopped in the running network by `start_live`.
         let previous = iface_for_radio(&benshi_entries(&ifaces), &store, &id)
             .filter(|previous| previous != &iface_name);
-        if let Some(previous) = &previous
-            && !crate::rns_config::remove_interface(&config_dir, previous)
-        {
-            return Err(AppError::internal("Config write error"));
-        }
         if !crate::rns_config::add_benshi_interface(
             &config_dir,
             crate::rns_config::BenshiInterfaceArgs {
@@ -222,6 +217,7 @@ pub async fn add_benshi_radio(
                 device: &id,
                 callsign: &callsign,
                 ssid: args.ssid,
+                replaces: previous.as_deref(),
             },
         ) {
             return Err(AppError::internal("Config write error"));

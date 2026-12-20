@@ -282,12 +282,18 @@
             if (picker !== p) return;
             var saved = ((reply && reply.radios) || []).filter(function(r) { return r.iface_name === name || r.id === iface.device; })[0];
             if (!saved) return;
-            readForm();
             p.radio = saved;
-            p.form.nickname = saved.nickname || p.form.nickname;
-            p.form.makeDefault = !!saved.is_default;
-            p.form.radioControl = !!saved.radio_control;
-            paint();
+            // Fill in only the switches the person hasn't touched, without
+            // redrawing the form under their typing. The nickname field already
+            // shows the interface's name, which is the nickname.
+            var setSwitch = function(key, field, value) {
+                var el = p.built.q('[data-benshi="' + key + '"]');
+                if (!el || el.checked !== p.form[field]) return;
+                p.form[field] = value;
+                el.checked = value;
+            };
+            setSwitch('default', 'makeDefault', !!saved.is_default);
+            setSwitch('radio-control', 'radioControl', !!saved.radio_control);
         }).catch(function() {});
     };
 

@@ -2289,6 +2289,9 @@ pub struct BenshiInterfaceArgs<'a> {
     /// The licensed station callsign the radio identifies with.
     pub callsign: &'a str,
     pub ssid: u8,
+    /// The radio's interface under an earlier name, replaced in the same
+    /// write so a rename never leaves the radio without one.
+    pub replaces: Option<&'a str>,
 }
 
 pub fn add_benshi_interface(config_dir: &Path, args: BenshiInterfaceArgs<'_>) -> bool {
@@ -2300,7 +2303,9 @@ pub fn add_benshi_interface(config_dir: &Path, args: BenshiInterfaceArgs<'_>) ->
         return false;
     }
     let block = benshi_block(args);
-    upsert_interface_block(config_dir, &[args.name], &block)
+    let mut remove = vec![args.name];
+    remove.extend(args.replaces);
+    upsert_interface_block(config_dir, &remove, &block)
 }
 
 /// An AX.25 callsign: one to six letters and digits.
@@ -3115,6 +3120,7 @@ mod tests {
                 device: "1B2C3D4E-0000-1111-2222-333344445555",
                 callsign: "ve3abc",
                 ssid: 7,
+                replaces: None,
             },
         ));
         let ifaces = get_all_interfaces(dir.path());
@@ -3135,6 +3141,34 @@ mod tests {
     }
 
     #[test]
+    fn renaming_a_benshi_radio_replaces_its_section_in_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = |name, replaces| BenshiInterfaceArgs {
+            name,
+            device: "AA-BB",
+            callsign: "VE3ABC",
+            ssid: 0,
+            replaces,
+        };
+        assert!(add_benshi_interface(dir.path(), args("Base", None)));
+        assert!(add_benshi_interface(dir.path(), args("Car", Some("Base"))));
+        let ifaces = get_all_interfaces(dir.path());
+        let names: Vec<_> = ifaces["benshi"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["Car"]);
+        // A refused name leaves the saved radio as it was.
+        assert!(!add_benshi_interface(
+            dir.path(),
+            args("Bad#name", Some("Car"))
+        ));
+        assert_eq!(get_all_interfaces(dir.path())["benshi"][0]["name"], "Car");
+    }
+
+    #[test]
     fn benshi_interface_refuses_bad_callsigns_and_ssids() {
         let dir = tempfile::tempdir().unwrap();
         let args = |callsign, ssid| BenshiInterfaceArgs {
@@ -3142,6 +3176,7 @@ mod tests {
             device: "AA:BB",
             callsign,
             ssid,
+            replaces: None,
         };
         assert!(!add_benshi_interface(dir.path(), args("", 0)));
         assert!(!add_benshi_interface(dir.path(), args("VE3ABCD", 0)));
