@@ -98,6 +98,8 @@ function isInterfaceConfigEnabled(iface) {
 }
 function interfaceSectionForConfigType(ifaceType) {
     if (ifaceType === 'rnode') return 'lora';
+    // Benshi radios (VHF/UHF over Bluetooth) sit with the other radios.
+    if (ifaceType === 'benshi') return 'lora';
     if (ifaceType === 'tcp_client' || ifaceType === 'backbone_client') return 'tcp';
     if (ifaceType === 'tcp_server' || ifaceType === 'backbone_server') return 'host';
     if (ifaceType === 'auto') return 'local';
@@ -466,6 +468,7 @@ function classifyInterface(iface) {
     // RNode is always LoRa, regardless of transport (BLE, USB serial).
     // The Bluetooth section is reserved for Bluetooth Peer peering only.
     if (typeName.indexOf('RNode') >= 0) return 'lora';
+    if (typeName.indexOf('BenshiKISS') >= 0) return 'lora';
     if (typeName.indexOf('BlePeer') >= 0) return 'ble';
     if (typeName.indexOf('AutoInterface') >= 0) return 'local';
     // A listener's accepted clients stay with the server that hosts them.
@@ -579,6 +582,7 @@ function emptyInterfaceConfigPayload() {
         tcp_server: [],
         backbone_client: [],
         backbone_server: [],
+        benshi: [],
         mobile_hardware: {},
     };
 }
@@ -710,6 +714,7 @@ function _interfaceConfigByName(ifaces) {
     (ifaces.backbone_client || []).forEach(function(i) { byName[i.name] = { iface: i, ifaceType: 'backbone_client' }; });
     (ifaces.backbone_server || []).forEach(function(i) { byName[i.name] = { iface: i, ifaceType: 'backbone_server' }; });
     (ifaces.auto || []).forEach(function(i) { byName[i.name] = { iface: i, ifaceType: 'auto' }; });
+    (ifaces.benshi || []).forEach(function(i) { byName[i.name] = { iface: i, ifaceType: 'benshi' }; });
     return byName;
 }
 
@@ -723,6 +728,7 @@ function applyNetworkInterfacePayload(ifaces, opts) {
     window._hubInterfacesData = ifaces;
     _cachedConfigIfaces = ifaces;
     _cachedConfigByName = _interfaceConfigByName(ifaces);
+    if (RS.benshi && typeof RS.benshi.onInterfaces === 'function') RS.benshi.onInterfaces();
     if (opts.render !== false) _renderConnectionsFromCache();
     if (typeof refreshConnectPublicServers === 'function') refreshConnectPublicServers(ifaces);
 }

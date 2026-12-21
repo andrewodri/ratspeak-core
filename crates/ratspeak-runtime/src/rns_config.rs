@@ -759,7 +759,7 @@ pub fn get_all_interfaces(config_dir: &Path) -> Value {
     use rns_runtime::config::ifac::{IfacConfigError, parse_ifac_size};
     use rns_runtime::config::{Config, ConfigValue};
     let mut result = json!({ "rnode": [], "auto": [], "tcp_client": [], "tcp_server": [],
-        "backbone_client": [], "backbone_server": [], "ble_peer": [] });
+        "backbone_client": [], "backbone_server": [], "ble_peer": [], "benshi": [] });
     let Some(content) = read_config(config_dir) else {
         return result;
     };
@@ -782,6 +782,7 @@ pub fn get_all_interfaces(config_dir: &Path) -> Value {
             "BackboneInterface" if section.has("target_host") => "backbone_client",
             "BackboneInterface" => "backbone_server",
             "BLEPeerInterface" => "ble_peer",
+            "BenshiKISSInterface" => "benshi",
             _ => continue,
         };
         let props = section
@@ -863,6 +864,7 @@ pub fn hub_interfaces(ifaces: &Value) -> HubInterfaces {
         backbone_client: group("backbone_client"),
         backbone_server: group("backbone_server"),
         ble_peer: group("ble_peer"),
+        benshi: group("benshi"),
         config_error: ifaces
             .get("config_error")
             .and_then(Value::as_str)
@@ -2276,6 +2278,51 @@ pub fn add_auto_interface(config_dir: &Path, name: &str, opts: &AutoInterfaceOpt
     upsert_interface_block(config_dir, &[name], &block)
 }
 
+/// A Benshi radio (Radtel RT-660, VGC VR-N76, BTech UV-PRO) over its
+/// Bluetooth LE KISS TNC: a `BenshiKISSInterface` block.
+#[derive(Debug, Clone, Copy)]
+pub struct BenshiInterfaceArgs<'a> {
+    pub name: &'a str,
+    /// The radio's Bluetooth identifier on this device, as the saved radios
+    /// list it (`storage/benshi_radios.json`).
+    pub device: &'a str,
+    /// The licensed station callsign the radio identifies with.
+    pub callsign: &'a str,
+    pub ssid: u8,
+    /// The radio's interface under an earlier name, replaced in the same
+    /// write so a rename never leaves the radio without one.
+    pub replaces: Option<&'a str>,
+}
+
+pub fn add_benshi_interface(config_dir: &Path, args: BenshiInterfaceArgs<'_>) -> bool {
+    if !safe_interface_name(args.name)
+        || !safe_config_scalar(args.device)
+        || !valid_callsign(args.callsign)
+        || args.ssid > 15
+    {
+        return false;
+    }
+    let block = benshi_block(args);
+    let mut remove = vec![args.name];
+    remove.extend(args.replaces);
+    upsert_interface_block(config_dir, &remove, &block)
+}
+
+/// An AX.25 callsign: one to six letters and digits.
+pub fn valid_callsign(callsign: &str) -> bool {
+    (1..=6).contains(&callsign.len()) && callsign.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn benshi_block(args: BenshiInterfaceArgs<'_>) -> String {
+    format!(
+        "\n  [[{name}]]\n    type = BenshiKISSInterface\n    device = {device}\n    callsign = {callsign}\n    ssid = {ssid}\n    enabled = true\n",
+        name = args.name,
+        device = args.device,
+        callsign = args.callsign.to_ascii_uppercase(),
+        ssid = args.ssid,
+    )
+}
+
 pub fn add_tcp_client(config_dir: &Path, name: &str, host: &str, port: u16) -> bool {
     add_tcp_client_with_ifac(config_dir, name, host, port, InterfaceIfacArgs::default())
 }
@@ -3063,6 +3110,81 @@ pub fn discovery_held_interface_types(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn benshi_interface_round_trips_through_the_benshi_group() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(add_benshi_interface(
+            dir.path(),
+            BenshiInterfaceArgs {
+                name: "Base radio",
+                device: "1B2C3D4E-0000-1111-2222-333344445555",
+                callsign: "ve3abc",
+                ssid: 7,
+                replaces: None,
+            },
+        ));
+        let ifaces = get_all_interfaces(dir.path());
+        let benshi = ifaces["benshi"].as_array().unwrap();
+        assert_eq!(benshi.len(), 1);
+        assert_eq!(benshi[0]["name"], "Base radio");
+        assert_eq!(benshi[0]["type"], "BenshiKISSInterface");
+        assert_eq!(benshi[0]["device"], "1B2C3D4E-0000-1111-2222-333344445555");
+        assert_eq!(benshi[0]["callsign"], "VE3ABC");
+        assert_eq!(benshi[0]["ssid"], "7");
+        assert!(remove_interface(dir.path(), "Base radio"));
+        assert!(
+            get_all_interfaces(dir.path())["benshi"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn renaming_a_benshi_radio_replaces_its_section_in_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = |name, replaces| BenshiInterfaceArgs {
+            name,
+            device: "AA-BB",
+            callsign: "VE3ABC",
+            ssid: 0,
+            replaces,
+        };
+        assert!(add_benshi_interface(dir.path(), args("Base", None)));
+        assert!(add_benshi_interface(dir.path(), args("Car", Some("Base"))));
+        let ifaces = get_all_interfaces(dir.path());
+        let names: Vec<_> = ifaces["benshi"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["Car"]);
+        // A refused name leaves the saved radio as it was.
+        assert!(!add_benshi_interface(
+            dir.path(),
+            args("Bad#name", Some("Car"))
+        ));
+        assert_eq!(get_all_interfaces(dir.path())["benshi"][0]["name"], "Car");
+    }
+
+    #[test]
+    fn benshi_interface_refuses_bad_callsigns_and_ssids() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = |callsign, ssid| BenshiInterfaceArgs {
+            name: "Radio",
+            device: "AA:BB",
+            callsign,
+            ssid,
+            replaces: None,
+        };
+        assert!(!add_benshi_interface(dir.path(), args("", 0)));
+        assert!(!add_benshi_interface(dir.path(), args("VE3ABCD", 0)));
+        assert!(!add_benshi_interface(dir.path(), args("VE3-1", 0)));
+        assert!(!add_benshi_interface(dir.path(), args("VE3ABC", 16)));
+        assert!(add_benshi_interface(dir.path(), args("VE3ABC", 15)));
+    }
+
     #[test]
     fn network_settings_own_their_reticulum_keys_and_nothing_else() {
         use ratspeak_api::network::NetworkSettings;

@@ -5,6 +5,11 @@ changes that materially affect how an artifact is reproduced.
 
 ## [Unreleased]
 
+### Added
+
+- Benshi radios (Radtel RT-660, VGC VR-N76, BTech UV-PRO): Network › Radio › Add a radio now asks LoRa or Benshi. The Benshi picker scans for radios with the Bluetooth LE KISS TNC (name, identifier, nickname), and saves the one you pick with a nickname, your callsign and SSID, as the default if you like, and with a radio control choice for later. It connects right away and again whenever the network starts. Its row says what the link is doing (looking, connecting, connected, not transmitting, can't reach the radio) and what to do about it. Edit and Remove are in its details. Needs rsReticulum with `spawn_benshi_kiss_runtime` and `benshi_kiss::link::link_states`.
+- Host commands `scan_benshi_radios`, `add_benshi_radio`, `update_benshi_radio`, `remove_benshi_radio` and `api_benshi_radio_states`, and a `benshi` group in `api_hub_interfaces`.
+
 ## [1.0.2]
 
 ### Added

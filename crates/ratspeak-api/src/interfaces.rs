@@ -93,6 +93,29 @@ crate::commands! {
     EnableBlePeer = "enable_ble_peer_interface" { args: EnableBlePeerArgs } -> InterfaceQueued;
     DisableBlePeer = "disable_ble_peer_interface" {} -> InterfaceQueued;
     DisconnectBlePeer = "disconnect_ble_peer" { address: String } -> InterfaceQueued;
+
+    /// Benshi radios (Radtel RT-660, VGC VR-N76, BTech UV-PRO) nearby with
+    /// the Bluetooth LE KISS TNC, merged with the saved ones. With
+    /// `radio_control`, radios known to lack the Benshi command service are
+    /// left out.
+    ScanBenshiRadios = "scan_benshi_radios" {
+        #[serde(default)]
+        radio_control: bool,
+    } -> BenshiRadioScan;
+    /// Save a Benshi radio (nickname, default, radio control) and start an
+    /// interface for it.
+    AddBenshiRadio = "add_benshi_radio" { args: AddBenshiRadioArgs } -> InterfaceQueued;
+    /// Change a saved radio's nickname, default or radio control.
+    UpdateBenshiRadio = "update_benshi_radio" { args: UpdateBenshiRadioArgs } -> BenshiRadioSaved;
+    /// Stop and remove a Benshi radio's interface; with `forget`, also drop
+    /// it from the saved radios.
+    RemoveBenshiRadio = "remove_benshi_radio" {
+        name: String,
+        #[serde(default)]
+        forget: bool,
+    } -> InterfaceQueued;
+    /// Each running Benshi radio interface's link state, by interface name.
+    GetBenshiRadioStates = "api_benshi_radio_states" {} -> BenshiRadioStates;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +752,9 @@ pub struct HubInterfaces {
     /// `BLEPeerInterface` sections; the Bluetooth Peer switch starts the first.
     #[serde(default)]
     pub ble_peer: Vec<ConfiguredInterface>,
+    /// `BenshiKISSInterface` sections: Benshi radios over Bluetooth LE.
+    #[serde(default)]
+    pub benshi: Vec<ConfiguredInterface>,
     /// Set when the configuration file cannot be parsed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
@@ -1193,4 +1219,119 @@ pub struct BlePeerSwitch {
     pub paused: bool,
     pub expires_at: u64,
     pub duration: u64,
+}
+
+/// Benshi radios a scan found or that are saved, for a picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BenshiRadioScan {
+    /// The default first, then other saved radios, then the rest by signal.
+    pub radios: Vec<BenshiRadioEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One radio in a Benshi radio picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BenshiRadioEntry {
+    /// The radio's Bluetooth identifier on this device.
+    pub id: String,
+    /// The radio's name, such as "RT-660".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i16>,
+    /// Found by this scan. A saved radio paired with this device often
+    /// advertises only to it, so one not found may still connect.
+    pub in_range: bool,
+    /// Offers the Benshi command service (radio status and control); unset
+    /// until the radio has been connected to once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_service: Option<bool>,
+    pub saved: bool,
+    pub is_default: bool,
+    pub radio_control: bool,
+    /// The interface that uses this radio, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iface_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AddBenshiRadioArgs {
+    /// The radio's Bluetooth identifier, from `scan_benshi_radios`.
+    pub id: String,
+    /// The radio's name from the scan, kept with the saved radio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Also names the interface; empty uses the radio's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    /// The licensed station callsign the radio identifies with: one to six
+    /// letters and digits.
+    pub callsign: String,
+    /// AX.25 SSID, 0 to 15.
+    #[serde(default)]
+    pub ssid: u8,
+    #[serde(default)]
+    pub make_default: bool,
+    /// Radio control (frequency and so on) over the Benshi command service,
+    /// for when it is available.
+    #[serde(default)]
+    pub radio_control: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UpdateBenshiRadioArgs {
+    pub id: String,
+    /// Empty clears the nickname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub make_default: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio_control: Option<bool>,
+}
+
+/// A saved Benshi radio, after a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BenshiRadioSaved {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    pub is_default: bool,
+    pub radio_control: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BenshiRadioStates {
+    pub radios: Vec<BenshiRadioState>,
+}
+
+/// What a Benshi radio interface is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BenshiRadioState {
+    pub name: String,
+    /// `searching`, `connecting`, `online`, `transmit_stuck` or `offline`.
+    pub state: String,
+    /// Online with the command service, so busy-channel and transmit checks
+    /// are on.
+    #[serde(default)]
+    pub status: bool,
+    /// For `offline`: the fault's kind, such as `not_found` or `bluetooth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
+    /// What a person can do about the state, in a sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// For `offline`: seconds until the next try.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_in_secs: Option<u64>,
 }

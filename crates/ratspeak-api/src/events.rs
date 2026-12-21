@@ -299,7 +299,7 @@ mod tests {
             },
             json!({
                 "rnode": [], "auto": [], "tcp_server": [], "backbone_client": [],
-                "backbone_server": [], "ble_peer": [], "mobile_hardware": {},
+                "backbone_server": [], "ble_peer": [], "benshi": [], "mobile_hardware": {},
                 "transport": {
                     "mode": "", "enabled": false, "configured_enabled": false,
                     "suppressed": false,

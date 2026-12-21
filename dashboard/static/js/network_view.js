@@ -126,16 +126,23 @@
             var trouble = status === 'pending' && typeof connectTroubleText === 'function' ? connectTroubleText(live) : '';
             // A connection that could not start at the network's start says so here, not in a toast.
             var startup = status === 'pending' && typeof interfaceStartupWarning === 'function' ? interfaceStartupWarning(name) : null;
-            var batt = a.section === 'lora' && status === 'up' ? radioBattery(name, live) : null;
+            // A running Benshi radio with no saved section (renamed in an earlier version) is still one.
+            var ifaceType = a.ifaceType || (String(iface.type || '').indexOf('BenshiKISS') >= 0 ? 'benshi' : a.ifaceType);
+            var batt = a.section === 'lora' && status === 'up' && ifaceType !== 'benshi' ? radioBattery(name, live) : null;
+            // A Benshi radio says what its link is doing (looking, connecting, not transmitting).
+            var benshi = ifaceType === 'benshi' && RS.benshi ? RS.benshi.stateFor(name) : null;
+            if (benshi && benshi.state === 'transmit_stuck' && status === 'up') status = 'pending';
+            var benshiWords = benshi && status === 'pending' && RS.benshi ? RS.benshi.words(benshi) : '';
             return {
+                benshi: benshi,
                 batt: batt,
-                id: name, name: display, kind: a.section, ifaceType: a.ifaceType, iface: iface, status: status,
+                id: name, name: display, kind: a.section, ifaceType: ifaceType, iface: iface, status: status,
                 tx: live ? live.txb || 0 : 0, rx: live ? live.rxb || 0 : 0,
                 peers: live && live.peers != null ? live.peers : null, clients: live && live.clients != null ? live.clients : null,
                 pub: a.section === 'tcp' ? publicServerFor(iface) : null, joined: a.ifaceType === 'joined',
                 note: status === 'off' || status === 'paused' ? NV.notes[name] || (blocked && typeof connectTroubleText === 'function' ? connectTroubleText(live) : '') : '',
                 startup: startup,
-                health: au && au.interface === name ? 'Multicast unavailable' : a.mobileHealth ? a.mobileHealth.label : (a.waitingForDevice ? 'Waiting for USB' : startup !== null ? 'Could not start' : trouble)
+                health: benshiWords ? benshiWords : au && au.interface === name ? 'Multicast unavailable' : a.mobileHealth ? a.mobileHealth.label : (a.waitingForDevice ? 'Waiting for USB' : startup !== null ? 'Could not start' : trouble)
             };
         }).filter(function(c) { return c.kind !== 'ble'; });
         var bleOn = !!window._blePeerEnabled || !!window._blePeerPaused;
@@ -420,13 +427,15 @@
         if (c.kind === 'tcp') return c.pub && c.pub.group === 'official' ? 'Ratspeak server' : (i.target_host || '');
         if (c.kind === 'ble') return 'Nearby by Bluetooth';
         if (c.kind === 'local') return 'This Wi-Fi or wired network';
+        if (c.ifaceType === 'benshi') return [benshiCall(i), 'Bluetooth'].filter(Boolean).join(' · ');
         if (c.kind === 'lora') return [radioMhz(i), radioVia(i)].filter(Boolean).join(' · ');
         if (c.kind === 'host') return i.listen_port ? 'Port ' + i.listen_port : '';
         return '';
     }
+    function benshiCall(i) { var call = String(i.callsign || ''); return call ? call + (Number(i.ssid) ? '-' + Number(i.ssid) : '') : ''; }
     // What a radio that isn't connecting needs from the person, in its detail.
     function radioTrouble(c) {
-        if (c.kind !== 'lora' || c.status === 'paused' || c.status === 'off') return null;
+        if (c.kind !== 'lora' || c.ifaceType === 'benshi' || c.status === 'paused' || c.status === 'off') return null;
         var i = c.iface || {}, port = String(i.port || ''), ble = port.indexOf('ble://') === 0;
         var hw = ble && window._cachedConfigIfaces && window._cachedConfigIfaces.mobile_hardware ? window._cachedConfigIfaces.mobile_hardware.ble_rnode : null;
         var live = !hw && typeof getInterfaceLiveStatus === 'function' ? getInterfaceLiveStatus(c.id) : null;
@@ -437,7 +446,7 @@
         var inFlight = /^(waiting_for_radio|reconnecting|connecting|initializing)$/.test(state);
         return { help: help, permission: ble && inFlight && reason === 'permission_needed', retry: state === 'failed' || (ble && state === 'disabled') };
     }
-    function leaveWord(c) { return c.kind === 'local' ? 'Turn off' : 'Disconnect'; }
+    function leaveWord(c) { return c.kind === 'local' ? 'Turn off' : c.ifaceType === 'benshi' ? 'Remove' : 'Disconnect'; }
     function facts(rows) { return '<dl class="ui-dl">' + rows.map(function(x) { return '<dt>' + x[0] + '</dt><dd>' + x[1] + '</dd>'; }).join('') + '</dl>'; }
     function editable(c) { return !c.joined && (c.kind === 'lora' || c.kind === 'host' || (c.kind === 'tcp' && !c.pub)); }
     function connDetail(c, M) {
@@ -448,6 +457,11 @@
         if (c.kind === 'local' && i.group_id) f.push(['Network', esc(i.group_id === 'reticulum' ? 'Default' : i.group_id)]);
         if (c.kind === 'local' && c.status === 'up' && c.peers != null) f.push(['Devices nearby', esc(String(c.peers))]);
         if (c.kind === 'host' && c.status === 'up' && c.clients != null) f.push(['Connected clients', esc(String(c.clients))]);
+        if (c.ifaceType === 'benshi') {
+            f.push(['Callsign', '<span class="ui-hash" data-hash-off>' + esc(benshiCall(i)) + '</span>']);
+            f.push(['Connected by', 'Bluetooth']);
+            if (c.benshi && c.benshi.state === 'online') f.push(['Radio status', c.benshi.status ? 'On' : 'Not available']);
+        }
         if (c.kind === 'lora' && radioMhz(i)) f.push(['Frequency', radioMhz(i)]);
         if (c.kind === 'lora' && radioVia(i)) f.push(['Connected by', radioVia(i)]);
         if (c.kind === 'host' && i.listen_port) f.push(['Port', esc(i.listen_port)]);
@@ -463,7 +477,7 @@
         // A joined connection isn't saved, so it has nothing to pause; Keep saves it.
         if (c.kind !== 'ble' && c.kind !== 'local' && !c.joined) {
             if (c.status === 'paused' || c.status === 'off') acts.push(btn('Resume', { act: 'op', attrs: ' data-op="resume" data-id="' + esc(c.id) + '"' }));
-            else if (c.kind === 'tcp' || c.kind === 'lora') acts.push(btn('Pause', { act: 'op', attrs: ' data-op="pause" data-id="' + esc(c.id) + '"' }));
+            else if (c.kind === 'tcp' || (c.kind === 'lora' && c.ifaceType !== 'benshi')) acts.push(btn('Pause', { act: 'op', attrs: ' data-op="pause" data-id="' + esc(c.id) + '"' }));
         }
         var trouble = radioTrouble(c);
         if (c.kind === 'ble' && c.blocked && M.ble.state === 'permission_needed') acts.push(btn(blePermissionAction(M), { act: 'ble-allow', cls: 'ui-btn--primary' }));
@@ -482,6 +496,7 @@
             (f.length ? facts(f) : '') +
             (c.kind === 'host' && RS.hostDiscovery ? '<div class="net-hostdisc" data-host="' + esc(c.id) + '"><h4 class="ui-section-title">Discovery</h4>' + RS.hostDiscovery.html(hostDraft(c), 'hc-') + '</div>' : '') +
             (c.startup ? '<div class="ui-notice ui-notice--warning">' + icon('alert') + '<div class="ui-notice-body"><b>Could not start.</b> ' + esc(c.startup) + '</div></div>' : '') +
+            (c.benshi && c.benshi.detail ? '<div class="ui-notice ui-notice--' + (RS.benshi && RS.benshi.trouble(c.benshi) ? 'warning' : 'info') + '">' + icon('alert') + '<div class="ui-notice-body"><b>' + esc(RS.benshi ? RS.benshi.words(c.benshi) : '') + '.</b> ' + esc(c.benshi.detail) + '</div></div>' : '') +
             (trouble && trouble.help ? '<div class="ui-notice ui-notice--warning">' + icon('alert') + '<div class="ui-notice-body"><b>' + esc(trouble.help.title) + '.</b> ' + link('Connection help', 'op', ' data-op="help" data-id="' + esc(c.id) + '"') + '</div></div>' : '') +
             '<div class="net-sec">' + link('Open in Activity', 'nav-activity') + '</div>' +
             '<div class="net-acts">' + acts.join('') + '</div></div>';
@@ -544,7 +559,7 @@
     }
     function menuItems(c) {
         var items = [{ label: 'Details', icon: 'info', op: 'details' }];
-        if ((c.kind === 'tcp' || c.kind === 'lora') && c.status !== 'off' && !c.joined) items.push(c.status === 'paused' ? { label: 'Resume', icon: 'play', op: 'resume' } : { label: 'Pause', icon: 'pause', op: 'pause' });
+        if ((c.kind === 'tcp' || c.kind === 'lora') && c.ifaceType !== 'benshi' && c.status !== 'off' && !c.joined) items.push(c.status === 'paused' ? { label: 'Resume', icon: 'play', op: 'resume' } : { label: 'Pause', icon: 'pause', op: 'pause' });
         if (c.joined) items.push({ label: 'Keep', icon: 'check', op: 'keep' });
         if (editable(c)) items.push({ label: 'Edit', icon: 'edit', op: 'edit' });
         if (c.kind === 'local') items.push({ label: 'Options', icon: 'sliders', op: 'options' });
@@ -1019,6 +1034,11 @@
         }
         NV.view = 'list'; NV.sel = null; NV.jump = true; render(true);
     }
+    // A radio is an RNode (LoRa) or a Benshi handheld; the chooser asks which.
+    function openRadioChooser() {
+        if (RS.benshi && typeof RS.benshi.openChooser === 'function') RS.benshi.openChooser();
+        else if (typeof openRnodeModal === 'function') openRnodeModal('ble');
+    }
     function connOp(op, id, trigger) {
         var M = model(), c = byId(M, id);
         if (!c) return;
@@ -1028,6 +1048,11 @@
                 if (c.peer && c.peer.addresses) c.peer.addresses.forEach(function(address) { RS.invoke('disconnect_ble_peer', { address: address }).catch(function() {}); });
                 else disableBle();
             }
+            return;
+        }
+        if (c.ifaceType === 'benshi' && RS.benshi) {
+            if (op === 'edit') RS.benshi.openEdit(c.id);
+            else if (op === 'leave') RS.benshi.remove(c.id);
             return;
         }
         if (op === 'help') { var t = radioTrouble(c); if (t && t.help && typeof showBleRnodeHelp === 'function') showBleRnodeHelp(t.help, function() { connOp('edit', id); }); return; }
@@ -1114,7 +1139,7 @@
             if (!on) { NV.setupFor = null; render(true); return; }
             NV.setupFor = kind; render(true);
             var done = function() { if (NV.setupFor === kind) { NV.setupFor = null; render(true); } };
-            if (kind === 'lora') { if (typeof openRnodeModal === 'function') openRnodeModal('ble'); }
+            if (kind === 'lora') openRadioChooser();
             else if (typeof openHostModal === 'function') openHostModal();
             watchSetupClose(kind, done);
             return;
@@ -1332,7 +1357,7 @@
                 }).catch(function() {});
             },
             local: function() { showWay('local', false, true); },
-            lora: function() { showWay('lora'); if (typeof openRnodeModal === 'function') openRnodeModal('ble'); },
+            lora: function() { showWay('lora'); openRadioChooser(); },
             // Hosted servers live on Hosting.
             host: function() {
                 if (typeof switchView === 'function') switchView('hosting');
@@ -1372,7 +1397,7 @@
                 return;
             case 'map-toggle': setMapCollapsed(!NV.mapCollapsed); return;
             case 'way-fold': foldWay(id); return;
-            case 'add-radio': if (typeof openRnodeModal === 'function') openRnodeModal('ble'); return;
+            case 'add-radio': openRadioChooser(); return;
             case 'pause-all': pauseAll(); return;
             case 'resume-all': resumeAll(); return;
             case 'join': {
